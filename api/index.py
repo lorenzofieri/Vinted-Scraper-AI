@@ -19,7 +19,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedScraperAIbot").strip().lstrip("@")
-SECRET_KEY = os.environ.get("SECRET_KEY", "vinted-ai-scout-secret-2026")
+SECRET_KEY = os.environ["SECRET_KEY"].strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 MODEL_ID = "gemini-3.5-flash-lite"
