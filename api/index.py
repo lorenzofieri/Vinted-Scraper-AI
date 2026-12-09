@@ -635,5 +635,6 @@ init();
 
 
 @app.get("/", response_class=HTMLResponse)
+@app.get("/api/index.py", response_class=HTMLResponse)
 async def index_page():
     return HTML_PAGE
