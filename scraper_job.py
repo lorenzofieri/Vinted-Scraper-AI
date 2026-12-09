@@ -57,7 +57,7 @@ class DealReport(BaseModel):
 
 
 def get_db():
-    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10)
+    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10, prepare_threshold=None)
 
 
 def ensure_columns():
@@ -266,7 +266,6 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
             await asyncio.sleep(random.uniform(0.4, 0.8))
         await browser.close()
 
-    # Una sola connessione DB per verificare tutti i 180+ annunci in blocco!
     with get_db() as conn, conn.cursor() as c:
         c.execute("SELECT item_id, price FROM seen_items WHERE search_id = %s", (search_id,))
         seen_map = {row[0]: (row[1] or 0) for row in c.fetchall()}
@@ -387,7 +386,6 @@ async def main():
                 if len(candidates) < MAX_CANDIDATES_PER_SEARCH:
                     candidates.append(item)
 
-        # Unico salvataggio batch su Supabase per tutti gli annunci visti!
         if all_seen_rows:
             with get_db() as conn, conn.cursor() as c:
                 c.executemany(
