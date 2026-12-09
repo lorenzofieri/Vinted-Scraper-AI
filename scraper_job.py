@@ -1,3 +1,6 @@
+import sys
+print("0. Script Python avviato!", flush=True)
+
 import asyncio
 import functools
 import io
@@ -19,8 +22,8 @@ from PIL import Image
 from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
-# Forza la stampa immediata nei log di GitHub Actions
 print = functools.partial(print, flush=True)
+print("1. Librerie importate correttamente.")
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 DATABASE_URL = os.environ["DATABASE_URL"].strip()
@@ -113,9 +116,9 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
         return DealReport.model_validate_json(resp.text)
 
     try:
-        return await asyncio.to_thread(_call)
+        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=25)
     except Exception as e:
-        print(f"  [!] Errore Gemini su '{item['title']}': {e}")
+        print(f"  [!] Errore/Timeout Gemini su '{item['title']}': {e}")
         return None
 
 
@@ -165,9 +168,10 @@ def parse_price(text: str) -> float:
 
 async def scrape_vinted_pages(query: str, price_from: float, price_to: float, search_id: int, max_pages: int = 2) -> List[dict]:
     collected = []
-    print(f"  [Vinted] Avvio browser per query='{query}' ({price_from}€ - {price_to}€, max {max_pages} pag.)")
+    print(f"  [Vinted] Avvio browser Chromium per query='{query}' ({price_from}€ - {price_to}€)...")
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
+        print("  [Vinted] Chromium avviato, apro pagina...")
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             locale="it-IT",
@@ -175,12 +179,14 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
         page = await context.new_page()
         for page_num in range(1, max_pages + 1):
             params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
+            url = f"https://www.vinted.it/catalog?{params}"
+            print(f"  [Vinted] Carico pagina {page_num}: {url}")
             try:
-                await page.goto(f"https://www.vinted.it/catalog?{params}", wait_until="domcontentloaded", timeout=20000)
+                await page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 await page.wait_for_selector("a[href*='/items/']", timeout=10000)
                 await page.wait_for_timeout(1000)
             except Exception as e:
-                print(f"  [Vinted] Pagina {page_num} interrotta o nessun risultato: {e}")
+                print(f"  [Vinted] Pagina {page_num} interrotta o bloccata: {e}")
                 break
 
             cards = await page.evaluate("""
@@ -197,7 +203,7 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                     };
                 }).filter(Boolean)
             """)
-            print(f"  [Vinted] Pagina {page_num}: trovate {len(cards)} card grezze.")
+            print(f"  [Vinted] Pagina {page_num}: trovate {len(cards)} card.")
             if not cards:
                 break
 
@@ -221,7 +227,7 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                 })
             await asyncio.sleep(random.uniform(0.8, 1.5))
         await browser.close()
-    print(f"  [Vinted] Nuovi annunci non ancora visti: {len(collected)}")
+    print(f"  [Vinted] Nuovi annunci da valutare: {len(collected)}")
     return collected
 
 
@@ -242,12 +248,12 @@ async def enrich_item(item: dict) -> dict:
 
 
 async def main():
-    print(">>> Avvio Vinted AI Scout Job...")
+    print("2. Connessione a Supabase in corso...")
     with get_db() as conn, conn.cursor() as c:
         c.execute("SELECT id, user_id, config_json, lookback_days, initial_scan_done FROM searches WHERE active = 1")
         searches = c.fetchall()
 
-    print(f">>> Connesso a Supabase. Trovate {len(searches)} ricerche attive.")
+    print(f"3. Connesso! Trovate {len(searches)} ricerche attive.")
     for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
         config = SearchConfig.model_validate_json(config_json)
         print(f"\n--- Ricerca #{search_id}: '{config.title}' (initial_scan_done={initial_scan_done}) ---")
@@ -296,7 +302,7 @@ async def main():
                 c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
             print(f"--- Ricerca #{search_id} completata (initial_scan_done impostato a 1) ---")
 
-    print("\n>>> Scansione completata con successo!")
+    print("\n4. Scansione completata con successo!")
 
 
 if __name__ == "__main__":
