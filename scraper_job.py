@@ -30,7 +30,6 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 DATABASE_URL = os.environ["DATABASE_URL"].strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
-# Disabilita retry lunghi interni dell'SDK per gestire noi il fallback rapido
 ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 15000})
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
 MAX_CANDIDATES_PER_SEARCH = 15
@@ -149,7 +148,7 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
         except Exception as e:
             err_str = str(e)
             if "503" in err_str or "UNAVAILABLE" in err_str or "Timeout" in type(e).__name__:
-                print(f"  [~] {model_name} occupato (503/timeout) su '{item['title'][:30]}', provo fallback...")
+                print(f"  [~] {model_name} occupato su '{item['title'][:30]}', provo fallback...")
                 continue
             print(f"  [!] Errore Gemini ({model_name}) su '{item['title'][:30]}': {e}")
             break
@@ -208,7 +207,7 @@ def parse_price(text: str) -> float:
 
 async def cleanup_sold_deals():
     with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT id, url, title FROM deals WHERE COALESCE(status, 'open') = 'open' AND match_score >= 8 LIMIT 10")
+        c.execute("SELECT id, url, title FROM deals WHERE COALESCE(status, 'open') = 'open' AND match_score >= 8 LIMIT 8")
         rows = c.fetchall()
     if not rows:
         return
@@ -235,6 +234,7 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
             locale="it-IT",
         )
         page = await context.new_page()
+        raw_cards = []
         for page_num in range(1, max_pages + 1):
             params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
             url = f"https://www.vinted.it/catalog?{params}"
@@ -262,38 +262,46 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
             """)
             if not cards:
                 break
-
-            seen_local = set()
-            for card in cards:
-                iid = card["id"]
-                if iid in seen_local:
-                    continue
-                seen_local.add(iid)
-                new_price = parse_price(card["raw_text"])
-                price_drop_from = None
-
-                with get_db() as conn, conn.cursor() as c:
-                    c.execute("SELECT price FROM seen_items WHERE item_id = %s AND search_id = %s", (iid, search_id))
-                    existing = c.fetchone()
-                    if existing:
-                        old_price = existing[0] or 0
-                        if new_price > 0 and old_price > 0 and (old_price - new_price) >= 2.0:
-                            price_drop_from = old_price
-                            c.execute("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", (new_price, iid, search_id))
-                        else:
-                            continue
-
-                collected.append({
-                    "id": iid,
-                    "title": card["title"].split(", prezzo:")[0].strip() or f"Articolo #{iid}",
-                    "price": new_price,
-                    "previous_price": price_drop_from,
-                    "url": card["url"],
-                    "raw_info": card["raw_text"].replace("\n", " | "),
-                    "photos": [card["thumb"]] if card["thumb"] else [],
-                })
-            await asyncio.sleep(random.uniform(0.5, 1.0))
+            raw_cards.extend(cards)
+            await asyncio.sleep(random.uniform(0.4, 0.8))
         await browser.close()
+
+    # Una sola connessione DB per verificare tutti i 180+ annunci in blocco!
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT item_id, price FROM seen_items WHERE search_id = %s", (search_id,))
+        seen_map = {row[0]: (row[1] or 0) for row in c.fetchall()}
+
+        seen_local = set()
+        price_updates = []
+        for card in raw_cards:
+            iid = card["id"]
+            if iid in seen_local:
+                continue
+            seen_local.add(iid)
+            new_price = parse_price(card["raw_text"])
+            price_drop_from = None
+
+            if iid in seen_map:
+                old_price = seen_map[iid]
+                if new_price > 0 and old_price > 0 and (old_price - new_price) >= 2.0:
+                    price_drop_from = old_price
+                    price_updates.append((new_price, iid, search_id))
+                else:
+                    continue
+
+            collected.append({
+                "id": iid,
+                "title": card["title"].split(", prezzo:")[0].strip() or f"Articolo #{iid}",
+                "price": new_price,
+                "previous_price": price_drop_from,
+                "url": card["url"],
+                "raw_info": card["raw_text"].replace("\n", " | "),
+                "photos": [card["thumb"]] if card["thumb"] else [],
+            })
+
+        if price_updates:
+            c.executemany("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", price_updates)
+
     print(f"  [Vinted] Nuovi annunci o ribassi trovati: {len(collected)}")
     return collected
 
@@ -366,21 +374,26 @@ async def main():
         market_stats = get_market_stats(search_id)
         max_pages = 2 if initial_scan_done == 0 else 1
         candidates = []
+        all_seen_rows = []
 
         for query in config.search_queries:
             items = await scrape_vinted_pages(query, config.price_min, config.price_max, search_id, max_pages=max_pages)
             for item in items:
-                with get_db() as conn, conn.cursor() as c:
-                    c.execute(
-                        "INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        (item["id"], search_id, item["price"]),
-                    )
+                all_seen_rows.append((item["id"], search_id, item["price"]))
                 if any(b.lower() in item["title"].lower() for b in config.exclude_keywords):
                     continue
                 if item["price"] > 0 and (item["price"] < config.price_min or item["price"] > config.price_max):
                     continue
                 if len(candidates) < MAX_CANDIDATES_PER_SEARCH:
                     candidates.append(item)
+
+        # Unico salvataggio batch su Supabase per tutti gli annunci visti!
+        if all_seen_rows:
+            with get_db() as conn, conn.cursor() as c:
+                c.executemany(
+                    "INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                    all_seen_rows,
+                )
 
         if candidates:
             tasks = [
