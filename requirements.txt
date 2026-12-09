@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+google-genai
+curl_cffi
+pillow
+pydantic
+psycopg[binary]
+requests

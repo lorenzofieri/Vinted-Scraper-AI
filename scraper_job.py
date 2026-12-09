@@ -1,0 +1,276 @@
+import asyncio
+import io
+import json
+import os
+import random
+import re
+import statistics
+from datetime import datetime, timedelta
+from typing import List, Optional
+from urllib.parse import urlencode
+
+import psycopg
+import requests
+from curl_cffi import requests as cffi_requests
+from google import genai
+from google.genai import types
+from PIL import Image
+from playwright.async_api import async_playwright
+from pydantic import BaseModel
+
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+
+ai_client = genai.Client(api_key=GEMINI_API_KEY)
+MODEL_ID = "gemini-2.5-flash"
+
+
+class SearchConfig(BaseModel):
+    title: str
+    search_queries: List[str]
+    price_min: float
+    price_max: float
+    exclude_keywords: List[str]
+    vision_checklist: List[str]
+
+
+class DealReport(BaseModel):
+    is_valid_match: bool
+    match_score: int
+    pros: List[str]
+    cons: List[str]
+    estimated_resale_price: float
+    recommended_offer: float
+    net_margin_eur: float
+    negotiation_message: str
+
+
+def get_db():
+    return psycopg.connect(DATABASE_URL, autocommit=True)
+
+
+def get_market_stats(search_id: int) -> dict:
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT price FROM seen_items WHERE search_id = %s AND price > 5", (search_id,))
+        prices = [row[0] for row in c.fetchall()]
+    if len(prices) < 5:
+        return {"count": len(prices), "median": None, "p25": None}
+    prices.sort()
+    return {
+        "count": len(prices),
+        "median": round(statistics.median(prices), 2),
+        "p25": round(prices[len(prices) // 4], 2),
+    }
+
+
+def download_and_resize_image(url: str) -> Optional[Image.Image]:
+    try:
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=8)
+        if resp.status_code == 200:
+            img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+            img.thumbnail((800, 800))
+            return img
+    except Exception:
+        pass
+    return None
+
+
+async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: dict) -> Optional[DealReport]:
+    photo_urls = item.get("photos", [])[:15]
+    downloaded_imgs = await asyncio.gather(*[asyncio.to_thread(download_and_resize_image, u) for u in photo_urls])
+    contents = [img for img in downloaded_imgs if img is not None]
+
+    stats_text = (
+        f"Mediana mercato su {market_stats['count']} annunci: {market_stats['median']}€ (25° percentile: {market_stats['p25']}€)."
+        if market_stats["median"]
+        else "Basati sui prezzi dell'usato in Italia."
+    )
+    prompt = f"""
+    Sei un esperto di flipping sull'usato (Vinted Italia). Analizza questo annuncio.
+    OBIETTIVO: {config.title}
+    CHECKLIST: {json.dumps(config.vision_checklist, ensure_ascii=False)}
+    DATI MERCATO: {stats_text}
+    ANNUNCIO: Titolo: {item['title']} | Prezzo: {item['price']}€ | Info: {item.get('raw_info', '')} | Descrizione: {item.get('description', '')}
+    """
+    contents.append(prompt)
+
+    def _call():
+        resp = ai_client.models.generate_content(
+            model=MODEL_ID,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=DealReport,
+                temperature=0.2,
+            ),
+        )
+        return DealReport.model_validate_json(resp.text)
+
+    try:
+        return await asyncio.to_thread(_call)
+    except Exception as e:
+        print(f"Errore Gemini: {e}")
+        return None
+
+
+def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_title: str):
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT telegram_chat_id, telegram_enabled FROM users WHERE id = %s", (user_id,))
+        row = c.fetchone()
+    if not row or not row[0] or not row[1]:
+        return
+
+    chat_id = row[0]
+    pros_txt = "\n".join([f"• {p}" for p in report.pros]) or "• Nessuno"
+    cons_txt = "\n".join([f"• {c}" for c in report.cons]) or "• Nessuno"
+    safe_title = item["title"].replace("*", "").replace("_", "").replace("`", "")
+    caption = (
+        f"🔥 *AFFARE — Score {report.match_score}/10*\n"
+        f"📂 _{search_title}_\n\n"
+        f"📌 *{safe_title}*\n"
+        f"💶 *Richiesti:* {item['price']:.2f}€ | *Offri:* *{report.recommended_offer:.2f}€* | *Netto:* *+{report.net_margin_eur:.2f}€*\n\n"
+        f"✅ *PRO:*\n{pros_txt}\n\n"
+        f"⚠️ *CONTRO:*\n{cons_txt}\n\n"
+        f"💬 `{report.negotiation_message}`\n\n"
+        f"🔗 [Apri su Vinted]({item['url']})"
+    )
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+    try:
+        if item.get("photos"):
+            requests.post(f"{api_url}/sendPhoto", json={
+                "chat_id": chat_id, "photo": item["photos"][0], "caption": caption[:1020], "parse_mode": "Markdown"
+            }, timeout=10)
+        else:
+            requests.post(f"{api_url}/sendMessage", json={
+                "chat_id": chat_id, "text": caption, "parse_mode": "Markdown"
+            }, timeout=10)
+    except Exception as e:
+        print(f"Errore Telegram: {e}")
+
+
+def parse_price(text: str) -> float:
+    matches = re.findall(r"(?:(\d+[.,]\d{2}|\d+)\s*€|€\s*(\d+[.,]\d{2}|\d+))", text.replace("\xa0", " "))
+    prices = [float((m1 or m2).replace(",", ".")) for m1, m2 in matches]
+    return prices[0] if prices else 0.0
+
+
+async def scrape_vinted_pages(query: str, price_from: float, price_to: float, search_id: int, max_pages: int = 3) -> List[dict]:
+    collected = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            locale="it-IT",
+        )
+        page = await context.new_page()
+        for page_num in range(1, max_pages + 1):
+            params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
+            try:
+                await page.goto(f"https://www.vinted.it/catalog?{params}", wait_until="domcontentloaded", timeout=25000)
+                await page.wait_for_selector("a[href*='/items/']", timeout=10000)
+                await page.wait_for_timeout(1200)
+            except Exception:
+                break
+
+            cards = await page.evaluate("""
+                () => Array.from(document.querySelectorAll("a[href*='/items/']")).map(a => {
+                    const m = a.href.match(/\\/items\\/(\\d+)/);
+                    if (!m) return null;
+                    const card = a.closest("[data-testid*='grid-item']") || a.parentElement?.parentElement || a;
+                    const img = card.querySelector("img");
+                    return {
+                        id: m[1], url: a.href.split("?")[0],
+                        title: a.getAttribute("title") || img?.alt || "",
+                        raw_text: card.innerText || "",
+                        thumb: img ? (img.src || img.getAttribute("data-src") || "") : ""
+                    };
+                }).filter(Boolean)
+            """)
+            if not cards:
+                break
+
+            seen_local = set()
+            for card in cards:
+                iid = card["id"]
+                if iid in seen_local:
+                    continue
+                seen_local.add(iid)
+                with get_db() as conn, conn.cursor() as c:
+                    c.execute("SELECT 1 FROM seen_items WHERE item_id = %s AND search_id = %s", (iid, search_id))
+                    if c.fetchone():
+                        continue
+                collected.append({
+                    "id": iid,
+                    "title": card["title"].split(", prezzo:")[0].strip() or f"Articolo #{iid}",
+                    "price": parse_price(card["raw_text"]),
+                    "url": card["url"],
+                    "raw_info": card["raw_text"].replace("\n", " | "),
+                    "photos": [card["thumb"]] if card["thumb"] else [],
+                })
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+        await browser.close()
+    return collected
+
+
+async def enrich_item(item: dict) -> dict:
+    try:
+        resp = await asyncio.to_thread(cffi_requests.get, item["url"], impersonate="chrome124", timeout=12)
+        if resp.status_code == 200:
+            html = resp.text
+            photos = [u for u in re.findall(r'https://images\d+\.vinted\.net/t/[^"\'\\]+', html) if "f800" in u or "1000" in u]
+            if photos:
+                item["photos"] = list(dict.fromkeys(photos))
+            desc = re.search(r'<meta property="og:description" content="([^"]*)"', html)
+            if desc:
+                item["description"] = desc.group(1)
+    except Exception:
+        pass
+    return item
+
+
+async def main():
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT id, user_id, config_json, lookback_days, initial_scan_done FROM searches WHERE active = 1")
+        searches = c.fetchall()
+
+    print(f"Trovate {len(searches)} ricerche attive.")
+    for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
+        config = SearchConfig.model_validate_json(config_json)
+        market_stats = get_market_stats(search_id)
+        max_pages = min(4, lookback_days) if initial_scan_done == 0 else 2
+
+        for query in config.search_queries:
+            items = await scrape_vinted_pages(query, config.price_min, config.price_max, search_id, max_pages=max_pages)
+            for item in items:
+                with get_db() as conn, conn.cursor() as c:
+                    c.execute("INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (item["id"], search_id, item["price"]))
+                if any(b.lower() in item["title"].lower() for b in config.exclude_keywords):
+                    continue
+                if item["price"] > 0 and (item["price"] < config.price_min or item["price"] > config.price_max):
+                    continue
+
+                item = await enrich_item(item)
+                report = await analyze_item_with_ai(item, config, market_stats)
+                if report and report.is_valid_match and report.match_score >= 6:
+                    with get_db() as conn, conn.cursor() as c:
+                        c.execute(
+                            """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, url, photos_json,
+                               match_score, pros_json, cons_json, estimated_resale, recommended_offer, net_margin, negotiation_message, created_at)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                            (user_id, item["id"], search_id, config.title, item["title"], item["price"], item["url"],
+                             json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros), json.dumps(report.cons),
+                             report.estimated_resale_price, report.recommended_offer, report.net_margin_eur, report.negotiation_message,
+                             datetime.now().strftime("%Y-%m-%d %H:%M")),
+                        )
+                    send_telegram_alert(user_id, item, report, config.title)
+
+        if initial_scan_done == 0:
+            with get_db() as conn, conn.cursor() as c:
+                c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
