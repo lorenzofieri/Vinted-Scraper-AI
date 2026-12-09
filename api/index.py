@@ -85,6 +85,11 @@ def init_db():
                 UNIQUE(item_id, search_id)
             )
         """)
+        # Migrazioni sicure per Profit Tracker e Price Drop
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'")
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS previous_price REAL DEFAULT NULL")
 
 
 _db_ready = False
@@ -153,6 +158,12 @@ class NewSearchRequest(BaseModel):
 
 class TelegramToggleRequest(BaseModel):
     enabled: bool
+
+
+class DealTrackRequest(BaseModel):
+    status: str  # 'open' | 'bought' | 'sold'
+    buy_price: Optional[float] = None
+    sold_price: Optional[float] = None
 
 
 def get_current_user(request: Request) -> dict:
@@ -319,22 +330,45 @@ async def api_deals(request: Request, sort_by: str = "score", search_id: Optiona
         if sort_by == "score"
         else ("id DESC" if sort_by == "recent" else "net_margin DESC, match_score DESC")
     )
+    cols = """id, search_id, search_title, title, price, url, photos_json, match_score,
+              pros_json, cons_json, estimated_resale, recommended_offer, net_margin,
+              negotiation_message, created_at, COALESCE(status, 'open'), buy_price, sold_price, previous_price"""
     with get_db() as conn, conn.cursor() as c:
         if search_id:
-            c.execute(f"SELECT * FROM deals WHERE user_id = %s AND search_id = %s ORDER BY {order_clause} LIMIT 60", (user["id"], search_id))
+            c.execute(f"SELECT {cols} FROM deals WHERE user_id = %s AND search_id = %s ORDER BY {order_clause} LIMIT 120", (user["id"], search_id))
         else:
-            c.execute(f"SELECT * FROM deals WHERE user_id = %s ORDER BY {order_clause} LIMIT 60", (user["id"],))
+            c.execute(f"SELECT {cols} FROM deals WHERE user_id = %s ORDER BY {order_clause} LIMIT 120", (user["id"],))
         rows = c.fetchall()
     return [
         {
-            "id": r[0], "search_id": r[3], "search_title": r[4], "title": r[5], "price": r[6],
-            "url": r[7], "photos": json.loads(r[8] or "[]"), "match_score": r[9],
-            "pros": json.loads(r[10] or "[]"), "cons": json.loads(r[11] or "[]"),
-            "estimated_resale": r[12], "recommended_offer": r[13], "net_margin": r[14],
-            "negotiation_message": r[15], "created_at": r[16],
+            "id": r[0], "search_id": r[1], "search_title": r[2], "title": r[3], "price": r[4],
+            "url": r[5], "photos": json.loads(r[6] or "[]"), "match_score": r[7],
+            "pros": json.loads(r[8] or "[]"), "cons": json.loads(r[9] or "[]"),
+            "estimated_resale": r[10], "recommended_offer": r[11], "net_margin": r[12],
+            "negotiation_message": r[13], "created_at": r[14],
+            "status": r[15], "buy_price": r[16], "sold_price": r[17], "previous_price": r[18],
         }
         for r in rows
     ]
+
+
+@app.post("/api/deals/{deal_id}/track")
+async def api_track_deal(deal_id: int, req: DealTrackRequest, request: Request):
+    user = get_current_user(request)
+    with get_db() as conn, conn.cursor() as c:
+        c.execute(
+            "UPDATE deals SET status = %s, buy_price = %s, sold_price = %s WHERE id = %s AND user_id = %s",
+            (req.status, req.buy_price, req.sold_price, deal_id, user["id"]),
+        )
+    return {"ok": True}
+
+
+@app.delete("/api/deals/{deal_id}")
+async def api_delete_deal(deal_id: int, request: Request):
+    user = get_current_user(request)
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("DELETE FROM deals WHERE id = %s AND user_id = %s", (deal_id, user["id"]))
+    return {"ok": True}
 
 
 @app.get("/api/searches")
@@ -395,40 +429,85 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Vinted AI Scout</title>
 <style>
-  :root { --bg:#0b0f19; --card:#131a2a; --border:#1f293d; --accent:#007782; --accent-hover:#0095a3; --text:#f1f5f9; --muted:#94a3b8; --green:#10b981; --red:#ef4444; --gold:#f59e0b; }
+  :root {
+    --bg:#0b0f19; --card:#131a2a; --border:#1f293d; --accent:#007782; --accent-hover:#0095a3;
+    --text:#f1f5f9; --muted:#94a3b8; --green:#10b981; --red:#ef4444; --gold:#f59e0b;
+    --tier-s:#ef4444; --tier-a:#f97316; --tier-b:#eab308; --tier-c:#22c55e;
+    --tier-d:#0ea5e9; --tier-e:#a855f7; --tier-f:#ec4899;
+  }
   * { box-sizing:border-box; margin:0; padding:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  body { background:var(--bg); color:var(--text); padding-bottom:40px; }
+  body { background:var(--bg); color:var(--text); padding-bottom:50px; }
   .topbar { background:var(--card); border-bottom:1px solid var(--border); padding:14px 20px; display:flex; justify-content:space-between; align-items:center; position:sticky; top:0; z-index:50; }
   .brand { font-weight:800; font-size:1.15rem; display:flex; align-items:center; gap:8px; }
   .brand span { color:var(--accent-hover); }
-  .container { max-width:960px; margin:0 auto; padding:18px 16px; }
+  .container { max-width:1060px; margin:0 auto; padding:18px 16px; }
   .auth-box { max-width:400px; margin:60px auto; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; }
   .auth-box h2 { margin-bottom:6px; }
   .auth-box p { color:var(--muted); font-size:0.9rem; margin-bottom:20px; }
-  input, textarea, select { width:100%; background:#0b0f19; border:1px solid var(--border); color:var(--text); padding:12px; border-radius:10px; font-size:0.95rem; margin-bottom:12px; }
+  input, textarea, select { width:100%; background:#0b0f19; border:1px solid var(--border); color:var(--text); padding:11px 12px; border-radius:10px; font-size:0.92rem; margin-bottom:12px; }
   input:focus, textarea:focus { outline:none; border-color:var(--accent-hover); }
-  button { background:var(--accent); color:#fff; border:none; padding:11px 16px; border-radius:10px; font-weight:600; cursor:pointer; font-size:0.92rem; transition:.15s; }
+  button { background:var(--accent); color:#fff; border:none; padding:10px 15px; border-radius:10px; font-weight:600; cursor:pointer; font-size:0.9rem; transition:.15s; }
   button:hover { background:var(--accent-hover); }
   button:disabled { opacity:0.6; cursor:not-allowed; }
   button.secondary { background:#1e293b; color:var(--text); }
   button.danger { background:rgba(239,68,68,.15); color:var(--red); border:1px solid rgba(239,68,68,.3); }
-  .panel { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; margin-bottom:18px; }
-  .panel-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:10px; }
-  .badge { padding:4px 10px; border-radius:999px; font-size:0.78rem; font-weight:700; }
+  .panel { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px 18px; margin-bottom:16px; }
+  .panel-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:10px; }
+  .badge { padding:3px 9px; border-radius:999px; font-size:0.76rem; font-weight:700; }
   .badge-green { background:rgba(16,185,129,.15); color:var(--green); }
   .badge-gold { background:rgba(245,158,11,.15); color:var(--gold); }
-  .search-item { display:flex; justify-content:space-between; align-items:center; padding:12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; gap:10px; flex-wrap:wrap; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:16px; }
-  .deal-card { background:var(--card); border:1px solid var(--border); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; }
-  .deal-img { width:100%; height:210px; object-fit:cover; background:#0b0f19; }
-  .deal-body { padding:15px; flex:1; display:flex; flex-direction:column; }
-  .deal-title { font-weight:700; font-size:1rem; margin-bottom:8px; line-height:1.3; }
-  .price-row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; font-size:0.85rem; }
-  .pill { background:#0b0f19; border:1px solid var(--border); padding:4px 8px; border-radius:8px; }
-  .list-small { font-size:0.83rem; color:var(--muted); margin-bottom:10px; padding-left:16px; }
-  .nego-box { background:#0b0f19; border:1px dashed var(--border); padding:9px; border-radius:8px; font-size:0.82rem; color:#cbd5e1; margin-bottom:12px; cursor:pointer; }
+  .search-item { display:flex; justify-content:space-between; align-items:center; padding:11px 12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; gap:10px; flex-wrap:wrap; }
   .hidden { display:none !important; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+
+  /* Profit Tracker Bar */
+  .stats-bar { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:16px; }
+  .stat-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px 16px; }
+  .stat-label { font-size:0.75rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .stat-val { font-size:1.3rem; font-weight:800; margin-top:4px; }
+
+  /* TIER LIST BOARD */
+  .tier-board { background:#161616; border:6px solid #161616; border-radius:12px; overflow:hidden; display:flex; flex-direction:column; gap:5px; box-shadow:0 12px 32px rgba(0,0,0,.45); }
+  .tier-row { display:flex; min-height:112px; background:#2b2b2b; }
+  .tier-label { width:86px; min-width:86px; display:flex; flex-direction:column; align-items:center; justify-content:center; font-weight:900; font-size:2rem; color:#111; user-select:none; text-align:center; padding:6px; }
+  .tier-label small { font-size:0.65rem; font-weight:700; opacity:0.8; margin-top:2px; letter-spacing:.03em; }
+  .tier-S { background:var(--tier-s); color:#fff; }
+  .tier-A { background:var(--tier-a); }
+  .tier-B { background:var(--tier-b); }
+  .tier-C { background:var(--tier-c); }
+  .tier-D { background:var(--tier-d); }
+  .tier-E { background:var(--tier-e); color:#fff; }
+  .tier-F { background:var(--tier-f); color:#fff; }
+  .tier-items { flex:1; display:flex; flex-wrap:wrap; gap:8px; padding:8px; align-items:center; }
+  .tier-empty { color:#6b7280; font-size:0.8rem; padding-left:8px; font-style:italic; }
+
+  /* TIER TILE */
+  .tier-tile { width:96px; height:96px; border-radius:8px; overflow:hidden; position:relative; cursor:pointer; background:#111; border:2px solid transparent; transition:transform .14s, border-color .14s; flex-shrink:0; }
+  .tier-tile:hover { transform:scale(1.06); border-color:#fff; z-index:5; }
+  .tier-tile img { width:100%; height:100%; object-fit:cover; display:block; }
+  .tier-tile .no-img { width:100%; height:100%; display:flex; align-items:center; justify-content:center; padding:6px; font-size:0.68rem; text-align:center; color:#cbd5e1; background:#1e293b; }
+  .tile-price { position:absolute; bottom:0; left:0; right:0; background:rgba(0,0,0,.82); color:#fff; font-size:0.72rem; font-weight:800; padding:2px 5px; display:flex; justify-content:space-between; }
+  .tile-margin { color:#34d399; }
+  .tile-badge { position:absolute; top:4px; right:4px; font-size:0.65rem; font-weight:800; padding:2px 5px; border-radius:5px; background:rgba(0,0,0,.78); color:#fff; }
+  .tile-drop { position:absolute; top:4px; left:4px; font-size:0.65rem; font-weight:800; padding:2px 5px; border-radius:5px; background:#ef4444; color:#fff; }
+  .tile-bought { border-color:#10b981; opacity:0.88; }
+
+  /* MODAL */
+  .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.78); display:flex; align-items:center; justify-content:center; z-index:100; padding:16px; }
+  .modal-card { background:var(--card); border:1px solid var(--border); border-radius:16px; max-width:540px; width:100%; max-height:90vh; overflow-y:auto; padding:20px; position:relative; }
+  .modal-close { position:absolute; top:14px; right:14px; background:#1e293b; width:34px; height:34px; border-radius:50%; padding:0; font-size:1.1rem; }
+  .modal-img { width:100%; height:240px; object-fit:cover; border-radius:10px; background:#0b0f19; margin-bottom:14px; }
+  .pill { background:#0b0f19; border:1px solid var(--border); padding:5px 9px; border-radius:8px; font-size:0.84rem; }
+  .list-small { font-size:0.85rem; color:var(--muted); margin:10px 0 12px 18px; line-height:1.45; }
+  .nego-box { background:#0b0f19; border:1px dashed var(--accent-hover); padding:10px; border-radius:8px; font-size:0.85rem; color:#e2e8f0; margin-bottom:12px; cursor:pointer; }
+  .live-dot { width:8px; height:8px; border-radius:50%; background:var(--green); display:inline-block; animation:pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.25} }
+
+  @media (max-width:600px) {
+    .tier-label { width:58px; min-width:58px; font-size:1.5rem; }
+    .tier-tile { width:82px; height:82px; }
+    .tier-row { min-height:96px; }
+  }
 </style>
 </head>
 <body>
@@ -455,8 +534,24 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="container">
+    <!-- PROFIT TRACKER -->
+    <div class="stats-bar">
+      <div class="stat-card">
+        <div class="stat-label">🏆 Tier S & A Attivi</div>
+        <div class="stat-val" id="stat-top">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">🛍️ Presi / In Rivendita</div>
+        <div class="stat-val" id="stat-bought">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">💰 Profitto Netto Reale</div>
+        <div class="stat-val" id="stat-profit" style="color:var(--green);">+0.00€</div>
+      </div>
+    </div>
+
     <div class="panel">
-      <div class="panel-header">
+      <div class="panel-header" style="margin-bottom:0;">
         <div>
           <strong>📲 Notifiche Telegram</strong>
           <div style="font-size:0.83rem; color:var(--muted);" id="tg-status-text">Verifica stato...</div>
@@ -486,24 +581,45 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="searches-list"></div>
     </div>
 
-    <div class="panel-header" style="margin-top:24px;">
-      <h3>🔥 Migliori Affari Trovati</h3>
+    <!-- TIER LIST HEADER -->
+    <div class="panel-header" style="margin-top:22px;">
+      <div class="row">
+        <h3>🏆 Tier List Affari</h3>
+        <span style="font-size:0.78rem; color:var(--muted); display:flex; align-items:center; gap:5px;">
+          <span class="live-dot"></span> Live (30s)
+        </span>
+      </div>
       <div class="row">
         <select id="filter-search" style="width:auto; margin-bottom:0;" onchange="loadDeals()">
           <option value="">Tutte le ricerche</option>
         </select>
-        <select id="sort-by" style="width:auto; margin-bottom:0;" onchange="loadDeals()">
-          <option value="score">Score AI più alto</option>
-          <option value="margin">Margine netto €</option>
-          <option value="recent">Più recenti</option>
-        </select>
+        <button class="secondary" style="padding:9px 12px;" onclick="loadDeals()">↻ Aggiorna</button>
       </div>
     </div>
-    <div id="deals-grid" class="grid"></div>
+
+    <!-- TIER LIST BOARD -->
+    <div id="tier-board" class="tier-board"></div>
   </div>
 </div>
 
+<!-- DETAIL MODAL -->
+<div id="deal-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
+  <div class="modal-card" id="modal-content"></div>
+</div>
+
 <script>
+let allDeals = [];
+
+const TIERS = [
+  { key: 'S', label: 'S', sub: 'TOP 10/10', test: d => d.match_score >= 10 },
+  { key: 'A', label: 'A', sub: '8-9/10',   test: d => d.match_score >= 8 && d.match_score < 10 },
+  { key: 'B', label: 'B', sub: '7/10',     test: d => d.match_score === 7 },
+  { key: 'C', label: 'C', sub: '6/10',     test: d => d.match_score === 6 },
+  { key: 'D', label: 'D', sub: '5/10',     test: d => d.match_score === 5 },
+  { key: 'E', label: 'E', sub: '3-4/10',   test: d => d.match_score >= 3 && d.match_score <= 4 },
+  { key: 'F', label: 'F', sub: '1-2/10',   test: d => d.match_score <= 2 },
+];
+
 async function api(url, opts={}) {
   const res = await fetch(url, { headers:{'Content-Type':'application/json'}, ...opts });
   const data = await res.json().catch(()=>({}));
@@ -536,6 +652,7 @@ async function init() {
     renderTelegram(me);
     await loadSearches();
     await loadDeals();
+    setInterval(loadDeals, 30000);
   } catch {
     document.getElementById('auth-view').classList.remove('hidden');
     document.getElementById('app-view').classList.add('hidden');
@@ -555,7 +672,7 @@ function renderTelegram(me) {
       box.appendChild(a);
     }
   } else {
-    txt.textContent = me.telegram_enabled ? '✅ Collegato e attivo' : '⏸️ Collegato ma in pausa';
+    txt.textContent = me.telegram_enabled ? '✅ Collegato e attivo (alert Tier S/A)' : '⏸️ Collegato ma in pausa';
     const btn = document.createElement('button');
     btn.className = 'secondary';
     btn.textContent = me.telegram_enabled ? 'Disattiva alert' : 'Attiva alert';
@@ -571,11 +688,15 @@ async function loadSearches() {
   const list = await api('/api/searches');
   const box = document.getElementById('searches-list');
   const sel = document.getElementById('filter-search');
+  const prev = sel.value;
   sel.innerHTML = '<option value="">Tutte le ricerche</option>';
-  if (!list.length) { box.innerHTML = '<p style="color:var(--muted);font-size:0.88rem;">Nessuna ricerca attiva. Creane una qui sopra!</p>'; return; }
+  if (!list.length) {
+    box.innerHTML = '<p style="color:var(--muted);font-size:0.88rem;">Nessuna ricerca attiva. Creane una qui sopra!</p>';
+    return;
+  }
   box.innerHTML = '';
   list.forEach(s => {
-    sel.innerHTML += `<option value="${s.id}">${s.title}</option>`;
+    sel.innerHTML += `<option value="${s.id}" ${String(s.id)===prev?'selected':''}>${s.title}</option>`;
     box.innerHTML += `
       <div class="search-item">
         <div>
@@ -601,7 +722,6 @@ async function createSearch() {
     await api('/api/searches', { method:'POST', body: JSON.stringify({prompt, lookback_days}) });
     document.getElementById('prompt').value = '';
     await loadSearches();
-    alert('Ricerca creata! Alla prossima scansione automatica troverai gli affari qui sotto e su Telegram.');
   } catch (e) {
     alert('Errore: ' + e.message);
   } finally {
@@ -613,35 +733,136 @@ async function createSearch() {
 async function toggleSearch(id) { await api(`/api/searches/${id}/toggle`, {method:'POST'}); loadSearches(); }
 async function deleteSearch(id) { await api(`/api/searches/${id}`, {method:'DELETE'}); loadSearches(); loadDeals(); }
 
+function updateStats(deals) {
+  const topCount = deals.filter(d => d.match_score >= 8 && d.status !== 'sold').length;
+  const boughtCount = deals.filter(d => d.status === 'bought').length;
+  const totalProfit = deals.reduce((acc, d) => {
+    if (d.status === 'sold' && d.sold_price != null && d.buy_price != null) {
+      return acc + (d.sold_price - d.buy_price);
+    }
+    return acc;
+  }, 0);
+  document.getElementById('stat-top').textContent = topCount;
+  document.getElementById('stat-bought').textContent = boughtCount;
+  const pEl = document.getElementById('stat-profit');
+  pEl.textContent = `${totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}€`;
+  pEl.style.color = totalProfit >= 0 ? 'var(--green)' : 'var(--red)';
+}
+
 async function loadDeals() {
-  const sort = document.getElementById('sort-by').value;
   const sid = document.getElementById('filter-search').value;
-  const deals = await api(`/api/deals?sort_by=${sort}${sid ? '&search_id='+sid : ''}`);
-  const grid = document.getElementById('deals-grid');
-  if (!deals.length) { grid.innerHTML = '<p style="color:var(--muted);">Nessun affare salvato ancora. Attendi la prossima scansione di GitHub Actions.</p>'; return; }
-  grid.innerHTML = deals.map(d => `
-    <div class="deal-card">
-      ${d.photos[0] ? `<img class="deal-img" src="${d.photos[0]}" loading="lazy">` : ''}
-      <div class="deal-body">
-        <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-          <span class="badge badge-green">Score ${d.match_score}/10</span>
-          <span style="font-size:0.75rem;color:var(--muted);">${d.search_title}</span>
+  allDeals = await api(`/api/deals?sort_by=score${sid ? '&search_id='+sid : ''}`);
+  updateStats(allDeals);
+  const board = document.getElementById('tier-board');
+
+  board.innerHTML = TIERS.map(t => {
+    const items = allDeals.filter(t.test);
+    const tilesHtml = items.length
+      ? items.map(d => `
+          <div class="tier-tile ${d.status==='bought'?'tile-bought':''}" onclick="openModal(${d.id})" title="${d.title.replace(/"/g,'')}">
+            ${d.photos[0]
+              ? `<img src="${d.photos[0]}" loading="lazy">`
+              : `<div class="no-img">${d.title.slice(0,28)}</div>`}
+            ${d.previous_price && d.previous_price > d.price ? `<span class="tile-drop">📉 -${Math.round(d.previous_price - d.price)}€</span>` : ''}
+            <span class="tile-badge">${d.status==='sold'?'✅':(d.status==='bought'?'🛍️':d.match_score+'/10')}</span>
+            <div class="tile-price">
+              <span>${d.price}€</span>
+              <span class="tile-margin">+${Math.round(d.net_margin)}€</span>
+            </div>
+          </div>
+        `).join('')
+      : `<span class="tier-empty">Nessun annuncio in fascia ${t.label}</span>`;
+
+    return `
+      <div class="tier-row">
+        <div class="tier-label tier-${t.key}">
+          ${t.label}
+          <small>${t.sub}</small>
         </div>
-        <div class="deal-title">${d.title}</div>
-        <div class="price-row">
-          <span class="pill">💶 <b>${d.price}€</b></span>
-          <span class="pill">🎯 Offri <b>${d.recommended_offer}€</b></span>
-          <span class="pill" style="color:var(--green);">📈 +${d.net_margin}€</span>
-        </div>
-        <ul class="list-small">
-          ${d.pros.slice(0,2).map(p=>`<li>✅ ${p}</li>`).join('')}
-          ${d.cons.slice(0,2).map(c=>`<li>⚠️ ${c}</li>`).join('')}
-        </ul>
-        <div class="nego-box" title="Clicca per copiare" onclick="navigator.clipboard.writeText(this.innerText);alert('Messaggio copiato!')">💬 ${d.negotiation_message}</div>
-        <a href="${d.url}" target="_blank" style="margin-top:auto;"><button style="width:100%;">Apri su Vinted ↗</button></a>
+        <div class="tier-items">${tilesHtml}</div>
+      </div>`;
+  }).join('');
+}
+
+function openModal(dealId) {
+  const d = allDeals.find(x => x.id === dealId);
+  if (!d) return;
+  const m = document.getElementById('modal-content');
+  m.innerHTML = `
+    <button class="modal-close" onclick="closeModal()">✕</button>
+    ${d.photos[0] ? `<img class="modal-img" src="${d.photos[0]}">` : ''}
+    <div class="row" style="margin-bottom:8px;">
+      <span class="badge badge-green">Score ${d.match_score}/10</span>
+      <span style="font-size:0.8rem;color:var(--muted);">${d.search_title} · ${d.created_at || ''}</span>
+    </div>
+    <h3 style="margin-bottom:10px; line-height:1.3;">${d.title}</h3>
+    <div class="row" style="margin-bottom:12px;">
+      <span class="pill">💶 Richiesti: <b>${d.price}€</b> ${d.previous_price ? `<s style="color:var(--muted);font-size:0.78rem;">${d.previous_price}€</s>` : ''}</span>
+      <span class="pill">🎯 Offri: <b>${d.recommended_offer}€</b></span>
+      <span class="pill" style="color:var(--green);">📈 Netto st.: <b>+${d.net_margin}€</b></span>
+    </div>
+    <ul class="list-small">
+      ${d.pros.map(p=>`<li>✅ ${p}</li>`).join('')}
+      ${d.cons.map(c=>`<li>⚠️ ${c}</li>`).join('')}
+    </ul>
+    <div class="nego-box" onclick="copyAndOpen(${d.id})">
+      <div style="font-size:0.72rem;color:var(--accent-hover);font-weight:700;margin-bottom:3px;">💬 MESSAGGIO TRATTATIVA (CLICCA PER COPIARE & APRIRE VINTED)</div>
+      ${d.negotiation_message}
+    </div>
+    <div class="row" style="margin-bottom:14px;">
+      <button style="flex:1;" onclick="copyAndOpen(${d.id})">📋 Copia Offerta & Apri Vinted ↗</button>
+    </div>
+
+    <!-- PROFIT TRACKER FORM -->
+    <div style="background:#0b0f19; border:1px solid var(--border); border-radius:10px; padding:12px;">
+      <div style="font-size:0.82rem; font-weight:700; margin-bottom:8px;">💰 Profit Tracker</div>
+      <div class="row">
+        <select id="trk-status" style="width:auto; margin-bottom:0;">
+          <option value="open" ${d.status==='open'?'selected':''}>Da valutare</option>
+          <option value="bought" ${d.status==='bought'?'selected':''}>🛍️ Preso (in casa)</option>
+          <option value="sold" ${d.status==='sold'?'selected':''}>✅ Rivenduto</option>
+        </select>
+        <input id="trk-buy" type="number" step="0.01" placeholder="Pagato €" value="${d.buy_price ?? d.recommended_offer}" style="width:105px; margin-bottom:0;">
+        <input id="trk-sold" type="number" step="0.01" placeholder="Rivenduto €" value="${d.sold_price ?? ''}" style="width:115px; margin-bottom:0;">
+        <button class="secondary" onclick="saveTrack(${d.id})">Salva</button>
+        <button class="danger" onclick="removeDeal(${d.id})">Scarta</button>
       </div>
     </div>
-  `).join('');
+  `;
+  document.getElementById('deal-modal').classList.remove('hidden');
+}
+
+function closeModal() {
+  document.getElementById('deal-modal').classList.add('hidden');
+}
+
+function copyAndOpen(dealId) {
+  const d = allDeals.find(x => x.id === dealId);
+  if (!d) return;
+  navigator.clipboard.writeText(d.negotiation_message).catch(()=>{});
+  window.open(d.url, '_blank');
+}
+
+async function saveTrack(dealId) {
+  const status = document.getElementById('trk-status').value;
+  const buyVal = document.getElementById('trk-buy').value;
+  const soldVal = document.getElementById('trk-sold').value;
+  await api(`/api/deals/${dealId}/track`, {
+    method: 'POST',
+    body: JSON.stringify({
+      status,
+      buy_price: buyVal !== '' ? parseFloat(buyVal) : null,
+      sold_price: soldVal !== '' ? parseFloat(soldVal) : null,
+    }),
+  });
+  closeModal();
+  await loadDeals();
+}
+
+async function removeDeal(dealId) {
+  await api(`/api/deals/${dealId}`, { method: 'DELETE' });
+  closeModal();
+  await loadDeals();
 }
 
 init();
