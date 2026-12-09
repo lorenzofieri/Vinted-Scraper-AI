@@ -9,6 +9,7 @@ import os
 import random
 import re
 import statistics
+import time
 from datetime import datetime
 from typing import List, Optional
 from urllib.parse import urlencode
@@ -29,9 +30,11 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 DATABASE_URL = os.environ["DATABASE_URL"].strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
-MODEL_ID = "gemini-3.5-flash-lite"
+# Disabilita retry lunghi interni dell'SDK per gestire noi il fallback rapido
+ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 15000})
+MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
 MAX_CANDIDATES_PER_SEARCH = 15
+CONCURRENCY_LIMIT = 3
 
 
 class SearchConfig(BaseModel):
@@ -98,10 +101,10 @@ def get_market_stats(search_id: int) -> dict:
 
 def download_and_resize_image(url: str) -> Optional[Image.Image]:
     try:
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=8)
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=6)
         if resp.status_code == 200:
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-            img.thumbnail((800, 800))
+            img.thumbnail((720, 720))
             return img
     except Exception:
         pass
@@ -109,7 +112,7 @@ def download_and_resize_image(url: str) -> Optional[Image.Image]:
 
 
 async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: dict) -> Optional[DealReport]:
-    photo_urls = item.get("photos", [])[:5]
+    photo_urls = item.get("photos", [])[:4]
     downloaded_imgs = await asyncio.gather(*[asyncio.to_thread(download_and_resize_image, u) for u in photo_urls])
     contents = [img for img in downloaded_imgs if img is not None]
 
@@ -128,23 +131,29 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
     """
     contents.append(prompt)
 
-    def _call():
-        resp = ai_client.models.generate_content(
-            model=MODEL_ID,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=DealReport,
-                temperature=0.2,
-            ),
-        )
-        return DealReport.model_validate_json(resp.text)
+    for model_name in MODELS_PRIORITY:
+        def _call(m=model_name):
+            resp = ai_client.models.generate_content(
+                model=m,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=DealReport,
+                    temperature=0.2,
+                ),
+            )
+            return DealReport.model_validate_json(resp.text)
 
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=25)
-    except Exception as e:
-        print(f"  [!] Errore/Timeout Gemini su '{item['title']}': {e}")
-        return None
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_call), timeout=16)
+        except Exception as e:
+            err_str = str(e)
+            if "503" in err_str or "UNAVAILABLE" in err_str or "Timeout" in type(e).__name__:
+                print(f"  [~] {model_name} occupato (503/timeout) su '{item['title'][:30]}', provo fallback...")
+                continue
+            print(f"  [!] Errore Gemini ({model_name}) su '{item['title'][:30]}': {e}")
+            break
+    return None
 
 
 def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_title: str, price_drop_from: Optional[float] = None):
@@ -181,12 +190,12 @@ def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_tit
         if item.get("photos"):
             requests.post(f"{api_url}/sendPhoto", json={
                 "chat_id": chat_id, "photo": item["photos"][0], "caption": caption[:1020], "parse_mode": "Markdown"
-            }, timeout=10)
+            }, timeout=8)
         else:
             requests.post(f"{api_url}/sendMessage", json={
                 "chat_id": chat_id, "text": caption, "parse_mode": "Markdown"
-            }, timeout=10)
-        print(f"  [TG] Alert Tier {tier} inviato a user_id={user_id} per '{item['title']}'")
+            }, timeout=8)
+        print(f"  [TG] Alert Tier {tier} inviato per '{item['title'][:35]}'")
     except Exception as e:
         print(f"  [!] Errore Telegram: {e}")
 
@@ -198,21 +207,20 @@ def parse_price(text: str) -> float:
 
 
 async def cleanup_sold_deals():
-    """Controlla gli annunci aperti in Tier S/A e rimuove quelli già venduti su Vinted."""
     with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT id, url, title FROM deals WHERE COALESCE(status, 'open') = 'open' AND match_score >= 8 LIMIT 12")
+        c.execute("SELECT id, url, title FROM deals WHERE COALESCE(status, 'open') = 'open' AND match_score >= 8 LIMIT 10")
         rows = c.fetchall()
     if not rows:
         return
     print(f"  [Cleanup] Verifico disponibilità di {len(rows)} annunci Tier S/A...")
     for deal_id, url, title in rows:
         try:
-            resp = await asyncio.to_thread(cffi_requests.get, url, impersonate="chrome124", timeout=8)
-            is_gone = resp.status_code == 404 or ("is_closed\":true" in resp.text) or ("Venduto" in resp.text and "Compra subito" not in resp.text)
+            resp = await asyncio.to_thread(cffi_requests.get, url, impersonate="chrome124", timeout=6)
+            is_gone = resp.status_code == 404 or ('"is_closed":true' in resp.text) or ("Venduto" in resp.text and "Compra subito" not in resp.text)
             if is_gone:
                 with get_db() as conn, conn.cursor() as c:
                     c.execute("DELETE FROM deals WHERE id = %s", (deal_id,))
-                print(f"  [Cleanup] Rimosso annuncio venduto/non disponibile: '{title}'")
+                print(f"  [Cleanup] Rimosso annuncio venduto: '{title[:35]}'")
         except Exception:
             pass
 
@@ -231,9 +239,9 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
             params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
             url = f"https://www.vinted.it/catalog?{params}"
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                await page.wait_for_selector("a[href*='/items/']", timeout=10000)
-                await page.wait_for_timeout(1000)
+                await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+                await page.wait_for_selector("a[href*='/items/']", timeout=8000)
+                await page.wait_for_timeout(800)
             except Exception as e:
                 print(f"  [Vinted] Pagina {page_num} interrotta: {e}")
                 break
@@ -269,7 +277,6 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                     existing = c.fetchone()
                     if existing:
                         old_price = existing[0] or 0
-                        # Rileva ribasso reale di almeno 2€
                         if new_price > 0 and old_price > 0 and (old_price - new_price) >= 2.0:
                             price_drop_from = old_price
                             c.execute("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", (new_price, iid, search_id))
@@ -285,15 +292,15 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                     "raw_info": card["raw_text"].replace("\n", " | "),
                     "photos": [card["thumb"]] if card["thumb"] else [],
                 })
-            await asyncio.sleep(random.uniform(0.8, 1.5))
+            await asyncio.sleep(random.uniform(0.5, 1.0))
         await browser.close()
-    print(f"  [Vinted] Nuovi annunci o ribassi da valutare: {len(collected)}")
+    print(f"  [Vinted] Nuovi annunci o ribassi trovati: {len(collected)}")
     return collected
 
 
 async def enrich_item(item: dict) -> dict:
     try:
-        resp = await asyncio.to_thread(cffi_requests.get, item["url"], impersonate="chrome124", timeout=10)
+        resp = await asyncio.to_thread(cffi_requests.get, item["url"], impersonate="chrome124", timeout=8)
         if resp.status_code == 200:
             html = resp.text
             photos = [u for u in re.findall(r'https://images\d+\.vinted\.net/t/[^"\'\\]+', html) if "f800" in u or "1000" in u]
@@ -307,7 +314,41 @@ async def enrich_item(item: dict) -> dict:
     return item
 
 
+async def process_candidate(sem: asyncio.Semaphore, idx: int, total: int, item: dict, user_id: int, search_id: int, config: SearchConfig, market_stats: dict):
+    async with sem:
+        print(f"  [AI {idx}/{total}] Analizzo: '{item['title'][:45]}' ({item['price']}€)")
+        item = await enrich_item(item)
+        report = await analyze_item_with_ai(item, config, market_stats)
+        if not report:
+            return
+        tier = score_to_tier(report.match_score)
+        print(f"    -> Esito [{idx}/{total}]: valid={report.is_valid_match}, Tier {tier} ({report.match_score}/10), margine={report.net_margin_eur}€")
+        if report.is_valid_match:
+            with get_db() as conn, conn.cursor() as c:
+                c.execute(
+                    """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, previous_price, url, photos_json,
+                       match_score, pros_json, cons_json, estimated_resale, recommended_offer, net_margin, negotiation_message, created_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (item_id, search_id) DO UPDATE SET
+                         price = EXCLUDED.price,
+                         previous_price = EXCLUDED.previous_price,
+                         match_score = EXCLUDED.match_score,
+                         recommended_offer = EXCLUDED.recommended_offer,
+                         net_margin = EXCLUDED.net_margin,
+                         negotiation_message = EXCLUDED.negotiation_message""",
+                    (
+                        user_id, item["id"], search_id, config.title, item["title"], item["price"], item.get("previous_price"),
+                        item["url"], json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros),
+                        json.dumps(report.cons), report.estimated_resale_price, report.recommended_offer,
+                        report.net_margin_eur, report.negotiation_message, datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    ),
+                )
+            if report.match_score >= 8:
+                send_telegram_alert(user_id, item, report, config.title, price_drop_from=item.get("previous_price"))
+
+
 async def main():
+    t0 = time.time()
     print("2. Connessione a Supabase in corso...")
     ensure_columns()
     await cleanup_sold_deals()
@@ -317,12 +358,14 @@ async def main():
         searches = c.fetchall()
 
     print(f"3. Connesso! Trovate {len(searches)} ricerche attive.")
+    sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
+
     for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
         config = SearchConfig.model_validate_json(config_json)
         print(f"\n--- Ricerca #{search_id}: '{config.title}' ---")
         market_stats = get_market_stats(search_id)
         max_pages = 2 if initial_scan_done == 0 else 1
-        analyzed_count = 0
+        candidates = []
 
         for query in config.search_queries:
             items = await scrape_vinted_pages(query, config.price_min, config.price_max, search_id, max_pages=max_pages)
@@ -336,45 +379,21 @@ async def main():
                     continue
                 if item["price"] > 0 and (item["price"] < config.price_min or item["price"] > config.price_max):
                     continue
-                if analyzed_count >= MAX_CANDIDATES_PER_SEARCH:
-                    continue
+                if len(candidates) < MAX_CANDIDATES_PER_SEARCH:
+                    candidates.append(item)
 
-                analyzed_count += 1
-                print(f"  [AI {analyzed_count}/{MAX_CANDIDATES_PER_SEARCH}] Analizzo: '{item['title']}' ({item['price']}€)")
-                item = await enrich_item(item)
-                report = await analyze_item_with_ai(item, config, market_stats)
-                if report:
-                    tier = score_to_tier(report.match_score)
-                    print(f"    -> Esito: valid={report.is_valid_match}, Tier {tier} ({report.match_score}/10), margine={report.net_margin_eur}€")
-                if report and report.is_valid_match:
-                    with get_db() as conn, conn.cursor() as c:
-                        c.execute(
-                            """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, previous_price, url, photos_json,
-                               match_score, pros_json, cons_json, estimated_resale, recommended_offer, net_margin, negotiation_message, created_at)
-                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                               ON CONFLICT (item_id, search_id) DO UPDATE SET
-                                 price = EXCLUDED.price,
-                                 previous_price = EXCLUDED.previous_price,
-                                 match_score = EXCLUDED.match_score,
-                                 recommended_offer = EXCLUDED.recommended_offer,
-                                 net_margin = EXCLUDED.net_margin,
-                                 negotiation_message = EXCLUDED.negotiation_message""",
-                            (
-                                user_id, item["id"], search_id, config.title, item["title"], item["price"], item.get("previous_price"),
-                                item["url"], json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros),
-                                json.dumps(report.cons), report.estimated_resale_price, report.recommended_offer,
-                                report.net_margin_eur, report.negotiation_message, datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            ),
-                        )
-                    # Manda alert Telegram solo per Tier S e Tier A (score >= 8)
-                    if report.match_score >= 8:
-                        send_telegram_alert(user_id, item, report, config.title, price_drop_from=item.get("previous_price"))
+        if candidates:
+            tasks = [
+                process_candidate(sem, i + 1, len(candidates), item, user_id, search_id, config, market_stats)
+                for i, item in enumerate(candidates)
+            ]
+            await asyncio.gather(*tasks)
 
         if initial_scan_done == 0:
             with get_db() as conn, conn.cursor() as c:
                 c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
 
-    print("\n4. Scansione completata con successo!")
+    print(f"\n4. Scansione completata con successo in {time.time() - t0:.1f}s!")
 
 
 if __name__ == "__main__":
