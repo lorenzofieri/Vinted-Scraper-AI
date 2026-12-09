@@ -22,7 +22,7 @@ TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedS
 SECRET_KEY = os.environ.get("SECRET_KEY", "vinted-ai-scout-secret-2026")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-MODEL_ID = "gemini-2.5-flash"
+MODEL_ID = "gemini-3.5-flash-lite"
 
 
 def get_db():
