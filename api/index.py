@@ -26,7 +26,7 @@ MODEL_ID = "gemini-3.5-flash-lite"
 
 
 def get_db():
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+    return psycopg.connect(DATABASE_URL, autocommit=True, prepare_threshold=None)
 
 
 def init_db():
@@ -563,7 +563,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="panel">
       <div class="panel-header">
         <strong>➕ Nuova Ricerca AI</strong>
-        <span style="font-size:0.8rem; color:var(--muted);">Scansione automatica ogni 10 min</span>
+        <span style="font-size:0.8rem; color:var(--muted);">Scansione automatica ogni 5 min</span>
       </div>
       <textarea id="prompt" rows="2" placeholder="Es: Nintendo Switch completa con joycon e dock sotto i 140 euro, no Lite e no rotta"></textarea>
       <div class="row">
