@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import secrets
+import time
 from datetime import datetime
 from typing import List, Optional
 
@@ -22,7 +23,7 @@ TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedS
 SECRET_KEY = os.environ["SECRET_KEY"].strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 
 def get_db():
@@ -201,24 +202,26 @@ def build_search_config(user_prompt: str) -> SearchConfig:
     Richiesta utente: "{user_prompt}"
     """
     last_err = None
-    for model_name in MODELS_PRIORITY:
-        try:
-            response = ai_client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=SearchConfig,
-                    temperature=0.2,
-                ),
-            )
-            return SearchConfig.model_validate_json(response.text)
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
-                continue
-            raise
+    for attempt in range(2):
+        for model_name in MODELS_PRIORITY:
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=SearchConfig,
+                        temperature=0.2,
+                    ),
+                )
+                return SearchConfig.model_validate_json(response.text)
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "404", "NOT_FOUND")):
+                    continue
+                raise
+        time.sleep(2)
     raise last_err
 
 
