@@ -15,8 +15,8 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedScraperAIbot").strip().lstrip("@")
 SECRET_KEY = os.environ.get("SECRET_KEY", "vinted-ai-scout-secret-2026")
@@ -356,7 +356,12 @@ async def api_searches(request: Request):
 @app.post("/api/searches")
 async def api_create_search(req: NewSearchRequest, request: Request):
     user = get_current_user(request)
-    config = await asyncio.to_thread(build_search_config, req.prompt)
+    if not ai_client:
+        raise HTTPException(status_code=500, detail="Chiave GEMINI_API_KEY mancante su Vercel.")
+    try:
+        config = await asyncio.to_thread(build_search_config, req.prompt)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Errore Gemini: {str(e)}")
     with get_db() as conn, conn.cursor() as c:
         c.execute(
             "INSERT INTO searches (user_id, raw_prompt, config_json, lookback_days, initial_scan_done, active) VALUES (%s, %s, %s, %s, 0, 1) RETURNING id",
@@ -404,6 +409,7 @@ HTML_PAGE = """<!DOCTYPE html>
   input:focus, textarea:focus { outline:none; border-color:var(--accent-hover); }
   button { background:var(--accent); color:#fff; border:none; padding:11px 16px; border-radius:10px; font-weight:600; cursor:pointer; font-size:0.92rem; transition:.15s; }
   button:hover { background:var(--accent-hover); }
+  button:disabled { opacity:0.6; cursor:not-allowed; }
   button.secondary { background:#1e293b; color:var(--text); }
   button.danger { background:rgba(239,68,68,.15); color:var(--red); border:1px solid rgba(239,68,68,.3); }
   .panel { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; margin-bottom:18px; }
@@ -471,7 +477,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <option value="7" selected>Ultimi 7 giorni</option>
           <option value="14">Ultimi 14 giorni</option>
         </select>
-        <button onclick="createSearch()">Avvia Monitoraggio</button>
+        <button id="create-btn" onclick="createSearch()">Avvia Monitoraggio</button>
       </div>
     </div>
 
@@ -587,11 +593,21 @@ async function loadSearches() {
 async function createSearch() {
   const prompt = document.getElementById('prompt').value.trim();
   const lookback_days = parseInt(document.getElementById('lookback').value);
+  const btn = document.getElementById('create-btn');
   if (!prompt) return;
-  document.getElementById('prompt').value = '';
-  await api('/api/searches', { method:'POST', body: JSON.stringify({prompt, lookback_days}) });
-  await loadSearches();
-  alert('Ricerca creata! Alla prossima scansione automatica (entro 10 minuti) troverai gli affari qui sotto e su Telegram.');
+  btn.disabled = true;
+  btn.textContent = 'Analisi AI in corso...';
+  try {
+    await api('/api/searches', { method:'POST', body: JSON.stringify({prompt, lookback_days}) });
+    document.getElementById('prompt').value = '';
+    await loadSearches();
+    alert('Ricerca creata! Alla prossima scansione automatica troverai gli affari qui sotto e su Telegram.');
+  } catch (e) {
+    alert('Errore: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Avvia Monitoraggio';
+  }
 }
 
 async function toggleSearch(id) { await api(`/api/searches/${id}/toggle`, {method:'POST'}); loadSearches(); }
