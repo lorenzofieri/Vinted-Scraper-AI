@@ -8,19 +8,27 @@ on:
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Install dependencies
         run: |
-          pip install playwright google-genai curl_cffi pillow pydantic psycopg[binary] requests
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
           playwright install chromium
-          playwright install-deps chromium
+
       - name: Run Vinted Scout
+        timeout-minutes: 4
         env:
+          PYTHONUNBUFFERED: "1"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: python scraper_job.py
+        run: python -u scraper_job.py
