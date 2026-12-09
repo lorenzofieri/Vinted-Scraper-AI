@@ -18,7 +18,7 @@ from pydantic import BaseModel
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedScraperAIbot").strip().lstrip("@")
 SECRET_KEY = os.environ.get("SECRET_KEY", "vinted-ai-scout-secret-2026")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -184,9 +184,9 @@ def build_search_config(user_prompt: str) -> SearchConfig:
     prompt = f"""
     Trasforma questa richiesta utente di ricerca usato su Vinted in una configurazione operativa strutturata.
     REGOLE:
-    - 'search_queries': max 2 query generiche e semplici (es. 'nintendo switch').
-    - 'exclude_keywords': varianti sbagliate da escludere nel titolo (es. 'lite', 'oled', 'solo scatola', 'rotta').
-    - 'price_min': se non indicato imposta un minimo ragionevole (es. 20).
+- 'search_queries': max 2 query generiche e semplici (es. 'nintendo switch').
+- 'exclude_keywords': varianti sbagliate da escludere nel titolo (es. 'lite', 'oled', 'solo scatola', 'rotta').
+- 'price_min': se non indicato imposta un minimo ragionevole (es. 20).
     Richiesta utente: "{user_prompt}"
     """
     response = ai_client.models.generate_content(
@@ -632,6 +632,11 @@ init();
 </script>
 </body>
 </html>"""
+
+
+@app.post("/api/index.py")
+async def vercel_post_proxy(request: Request):
+    return await api_telegram_webhook(request)
 
 
 @app.get("/", response_class=HTMLResponse)
