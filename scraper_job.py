@@ -1,11 +1,12 @@
 import asyncio
+import functools
 import io
 import json
 import os
 import random
 import re
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Optional
 from urllib.parse import urlencode
 
@@ -18,12 +19,16 @@ from PIL import Image
 from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-DATABASE_URL = os.environ["DATABASE_URL"]
+# Forza la stampa immediata nei log di GitHub Actions
+print = functools.partial(print, flush=True)
+
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+DATABASE_URL = os.environ["DATABASE_URL"].strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 MODEL_ID = "gemini-3.5-flash-lite"
+MAX_CANDIDATES_PER_SEARCH = 15
 
 
 class SearchConfig(BaseModel):
@@ -47,7 +52,7 @@ class DealReport(BaseModel):
 
 
 def get_db():
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10)
 
 
 def get_market_stats(search_id: int) -> dict:
@@ -77,7 +82,7 @@ def download_and_resize_image(url: str) -> Optional[Image.Image]:
 
 
 async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: dict) -> Optional[DealReport]:
-    photo_urls = item.get("photos", [])[:15]
+    photo_urls = item.get("photos", [])[:5]
     downloaded_imgs = await asyncio.gather(*[asyncio.to_thread(download_and_resize_image, u) for u in photo_urls])
     contents = [img for img in downloaded_imgs if img is not None]
 
@@ -110,7 +115,7 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
     try:
         return await asyncio.to_thread(_call)
     except Exception as e:
-        print(f"Errore Gemini: {e}")
+        print(f"  [!] Errore Gemini su '{item['title']}': {e}")
         return None
 
 
@@ -147,8 +152,9 @@ def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_tit
             requests.post(f"{api_url}/sendMessage", json={
                 "chat_id": chat_id, "text": caption, "parse_mode": "Markdown"
             }, timeout=10)
+        print(f"  [TG] Alert inviato a user_id={user_id} per '{item['title']}'")
     except Exception as e:
-        print(f"Errore Telegram: {e}")
+        print(f"  [!] Errore Telegram: {e}")
 
 
 def parse_price(text: str) -> float:
@@ -157,8 +163,9 @@ def parse_price(text: str) -> float:
     return prices[0] if prices else 0.0
 
 
-async def scrape_vinted_pages(query: str, price_from: float, price_to: float, search_id: int, max_pages: int = 3) -> List[dict]:
+async def scrape_vinted_pages(query: str, price_from: float, price_to: float, search_id: int, max_pages: int = 2) -> List[dict]:
     collected = []
+    print(f"  [Vinted] Avvio browser per query='{query}' ({price_from}€ - {price_to}€, max {max_pages} pag.)")
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -169,10 +176,11 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
         for page_num in range(1, max_pages + 1):
             params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
             try:
-                await page.goto(f"https://www.vinted.it/catalog?{params}", wait_until="domcontentloaded", timeout=25000)
+                await page.goto(f"https://www.vinted.it/catalog?{params}", wait_until="domcontentloaded", timeout=20000)
                 await page.wait_for_selector("a[href*='/items/']", timeout=10000)
-                await page.wait_for_timeout(1200)
-            except Exception:
+                await page.wait_for_timeout(1000)
+            except Exception as e:
+                print(f"  [Vinted] Pagina {page_num} interrotta o nessun risultato: {e}")
                 break
 
             cards = await page.evaluate("""
@@ -189,6 +197,7 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                     };
                 }).filter(Boolean)
             """)
+            print(f"  [Vinted] Pagina {page_num}: trovate {len(cards)} card grezze.")
             if not cards:
                 break
 
@@ -210,14 +219,15 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                     "raw_info": card["raw_text"].replace("\n", " | "),
                     "photos": [card["thumb"]] if card["thumb"] else [],
                 })
-            await asyncio.sleep(random.uniform(1.0, 2.0))
+            await asyncio.sleep(random.uniform(0.8, 1.5))
         await browser.close()
+    print(f"  [Vinted] Nuovi annunci non ancora visti: {len(collected)}")
     return collected
 
 
 async def enrich_item(item: dict) -> dict:
     try:
-        resp = await asyncio.to_thread(cffi_requests.get, item["url"], impersonate="chrome124", timeout=12)
+        resp = await asyncio.to_thread(cffi_requests.get, item["url"], impersonate="chrome124", timeout=10)
         if resp.status_code == 200:
             html = resp.text
             photos = [u for u in re.findall(r'https://images\d+\.vinted\.net/t/[^"\'\\]+', html) if "f800" in u or "1000" in u]
@@ -232,44 +242,61 @@ async def enrich_item(item: dict) -> dict:
 
 
 async def main():
+    print(">>> Avvio Vinted AI Scout Job...")
     with get_db() as conn, conn.cursor() as c:
         c.execute("SELECT id, user_id, config_json, lookback_days, initial_scan_done FROM searches WHERE active = 1")
         searches = c.fetchall()
 
-    print(f"Trovate {len(searches)} ricerche attive.")
+    print(f">>> Connesso a Supabase. Trovate {len(searches)} ricerche attive.")
     for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
         config = SearchConfig.model_validate_json(config_json)
+        print(f"\n--- Ricerca #{search_id}: '{config.title}' (initial_scan_done={initial_scan_done}) ---")
         market_stats = get_market_stats(search_id)
-        max_pages = min(4, lookback_days) if initial_scan_done == 0 else 2
+        max_pages = 2 if initial_scan_done == 0 else 1
+        analyzed_count = 0
 
         for query in config.search_queries:
             items = await scrape_vinted_pages(query, config.price_min, config.price_max, search_id, max_pages=max_pages)
             for item in items:
                 with get_db() as conn, conn.cursor() as c:
-                    c.execute("INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (item["id"], search_id, item["price"]))
+                    c.execute(
+                        "INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                        (item["id"], search_id, item["price"]),
+                    )
                 if any(b.lower() in item["title"].lower() for b in config.exclude_keywords):
                     continue
                 if item["price"] > 0 and (item["price"] < config.price_min or item["price"] > config.price_max):
                     continue
+                if analyzed_count >= MAX_CANDIDATES_PER_SEARCH:
+                    continue
 
+                analyzed_count += 1
+                print(f"  [AI {analyzed_count}/{MAX_CANDIDATES_PER_SEARCH}] Analizzo: '{item['title']}' ({item['price']}€)")
                 item = await enrich_item(item)
                 report = await analyze_item_with_ai(item, config, market_stats)
+                if report:
+                    print(f"    -> Esito: valid={report.is_valid_match}, score={report.match_score}/10, margine={report.net_margin_eur}€")
                 if report and report.is_valid_match and report.match_score >= 6:
                     with get_db() as conn, conn.cursor() as c:
                         c.execute(
                             """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, url, photos_json,
                                match_score, pros_json, cons_json, estimated_resale, recommended_offer, net_margin, negotiation_message, created_at)
                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                            (user_id, item["id"], search_id, config.title, item["title"], item["price"], item["url"],
-                             json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros), json.dumps(report.cons),
-                             report.estimated_resale_price, report.recommended_offer, report.net_margin_eur, report.negotiation_message,
-                             datetime.now().strftime("%Y-%m-%d %H:%M")),
+                            (
+                                user_id, item["id"], search_id, config.title, item["title"], item["price"], item["url"],
+                                json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros), json.dumps(report.cons),
+                                report.estimated_resale_price, report.recommended_offer, report.net_margin_eur, report.negotiation_message,
+                                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                            ),
                         )
                     send_telegram_alert(user_id, item, report, config.title)
 
         if initial_scan_done == 0:
             with get_db() as conn, conn.cursor() as c:
                 c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
+            print(f"--- Ricerca #{search_id} completata (initial_scan_done impostato a 1) ---")
+
+    print("\n>>> Scansione completata con successo!")
 
 
 if __name__ == "__main__":
