@@ -31,7 +31,7 @@ DATABASE_URL = os.environ["DATABASE_URL"].strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 15000})
-MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 MAX_CANDIDATES_PER_SEARCH = 15
 CONCURRENCY_LIMIT = 3
 
