@@ -22,7 +22,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          playwright install chromium
+          python -m playwright install chromium --with-deps
 
       - name: Run Vinted Scout
         timeout-minutes: 4
