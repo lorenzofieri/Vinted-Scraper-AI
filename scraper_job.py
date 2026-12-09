@@ -58,6 +58,30 @@ def get_db():
     return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10)
 
 
+def ensure_columns():
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'")
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
+        c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS previous_price REAL DEFAULT NULL")
+
+
+def score_to_tier(score: int) -> str:
+    if score >= 10:
+        return "S"
+    if score >= 8:
+        return "A"
+    if score == 7:
+        return "B"
+    if score == 6:
+        return "C"
+    if score == 5:
+        return "D"
+    if score >= 3:
+        return "E"
+    return "F"
+
+
 def get_market_stats(search_id: int) -> dict:
     with get_db() as conn, conn.cursor() as c:
         c.execute("SELECT price FROM seen_items WHERE search_id = %s AND price > 5", (search_id,))
@@ -96,6 +120,7 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
     )
     prompt = f"""
     Sei un esperto di flipping sull'usato (Vinted Italia). Analizza questo annuncio.
+    Assegna match_score da 1 a 10 (10 = affare imperdibile Tier S, 8-9 = ottimo affare Tier A, 6-7 = discreto, <=5 = margine basso o difetti).
     OBIETTIVO: {config.title}
     CHECKLIST: {json.dumps(config.vision_checklist, ensure_ascii=False)}
     DATI MERCATO: {stats_text}
@@ -122,7 +147,7 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
         return None
 
 
-def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_title: str):
+def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_title: str, price_drop_from: Optional[float] = None):
     if not TELEGRAM_BOT_TOKEN:
         return
     with get_db() as conn, conn.cursor() as c:
@@ -132,11 +157,17 @@ def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_tit
         return
 
     chat_id = row[0]
+    tier = score_to_tier(report.match_score)
     pros_txt = "\n".join([f"• {p}" for p in report.pros]) or "• Nessuno"
     cons_txt = "\n".join([f"• {c}" for c in report.cons]) or "• Nessuno"
     safe_title = item["title"].replace("*", "").replace("_", "").replace("`", "")
+    header = (
+        f"📉 *RIBASSO PREZZO ({price_drop_from:.2f}€ → {item['price']:.2f}€) — TIER {tier}*\n"
+        if price_drop_from
+        else f"🔥 *TIER {tier} ({report.match_score}/10)*\n"
+    )
     caption = (
-        f"🔥 *AFFARE — Score {report.match_score}/10*\n"
+        f"{header}"
         f"📂 _{search_title}_\n\n"
         f"📌 *{safe_title}*\n"
         f"💶 *Richiesti:* {item['price']:.2f}€ | *Offri:* *{report.recommended_offer:.2f}€* | *Netto:* *+{report.net_margin_eur:.2f}€*\n\n"
@@ -155,7 +186,7 @@ def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_tit
             requests.post(f"{api_url}/sendMessage", json={
                 "chat_id": chat_id, "text": caption, "parse_mode": "Markdown"
             }, timeout=10)
-        print(f"  [TG] Alert inviato a user_id={user_id} per '{item['title']}'")
+        print(f"  [TG] Alert Tier {tier} inviato a user_id={user_id} per '{item['title']}'")
     except Exception as e:
         print(f"  [!] Errore Telegram: {e}")
 
@@ -166,12 +197,31 @@ def parse_price(text: str) -> float:
     return prices[0] if prices else 0.0
 
 
+async def cleanup_sold_deals():
+    """Controlla gli annunci aperti in Tier S/A e rimuove quelli già venduti su Vinted."""
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT id, url, title FROM deals WHERE COALESCE(status, 'open') = 'open' AND match_score >= 8 LIMIT 12")
+        rows = c.fetchall()
+    if not rows:
+        return
+    print(f"  [Cleanup] Verifico disponibilità di {len(rows)} annunci Tier S/A...")
+    for deal_id, url, title in rows:
+        try:
+            resp = await asyncio.to_thread(cffi_requests.get, url, impersonate="chrome124", timeout=8)
+            is_gone = resp.status_code == 404 or ("is_closed\":true" in resp.text) or ("Venduto" in resp.text and "Compra subito" not in resp.text)
+            if is_gone:
+                with get_db() as conn, conn.cursor() as c:
+                    c.execute("DELETE FROM deals WHERE id = %s", (deal_id,))
+                print(f"  [Cleanup] Rimosso annuncio venduto/non disponibile: '{title}'")
+        except Exception:
+            pass
+
+
 async def scrape_vinted_pages(query: str, price_from: float, price_to: float, search_id: int, max_pages: int = 2) -> List[dict]:
     collected = []
-    print(f"  [Vinted] Avvio browser Chromium per query='{query}' ({price_from}€ - {price_to}€)...")
+    print(f"  [Vinted] Avvio Chromium per query='{query}' ({price_from}€ - {price_to}€)...")
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        print("  [Vinted] Chromium avviato, apro pagina...")
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             locale="it-IT",
@@ -180,13 +230,12 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
         for page_num in range(1, max_pages + 1):
             params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
             url = f"https://www.vinted.it/catalog?{params}"
-            print(f"  [Vinted] Carico pagina {page_num}: {url}")
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 await page.wait_for_selector("a[href*='/items/']", timeout=10000)
                 await page.wait_for_timeout(1000)
             except Exception as e:
-                print(f"  [Vinted] Pagina {page_num} interrotta o bloccata: {e}")
+                print(f"  [Vinted] Pagina {page_num} interrotta: {e}")
                 break
 
             cards = await page.evaluate("""
@@ -203,7 +252,6 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                     };
                 }).filter(Boolean)
             """)
-            print(f"  [Vinted] Pagina {page_num}: trovate {len(cards)} card.")
             if not cards:
                 break
 
@@ -213,21 +261,33 @@ async def scrape_vinted_pages(query: str, price_from: float, price_to: float, se
                 if iid in seen_local:
                     continue
                 seen_local.add(iid)
+                new_price = parse_price(card["raw_text"])
+                price_drop_from = None
+
                 with get_db() as conn, conn.cursor() as c:
-                    c.execute("SELECT 1 FROM seen_items WHERE item_id = %s AND search_id = %s", (iid, search_id))
-                    if c.fetchone():
-                        continue
+                    c.execute("SELECT price FROM seen_items WHERE item_id = %s AND search_id = %s", (iid, search_id))
+                    existing = c.fetchone()
+                    if existing:
+                        old_price = existing[0] or 0
+                        # Rileva ribasso reale di almeno 2€
+                        if new_price > 0 and old_price > 0 and (old_price - new_price) >= 2.0:
+                            price_drop_from = old_price
+                            c.execute("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", (new_price, iid, search_id))
+                        else:
+                            continue
+
                 collected.append({
                     "id": iid,
                     "title": card["title"].split(", prezzo:")[0].strip() or f"Articolo #{iid}",
-                    "price": parse_price(card["raw_text"]),
+                    "price": new_price,
+                    "previous_price": price_drop_from,
                     "url": card["url"],
                     "raw_info": card["raw_text"].replace("\n", " | "),
                     "photos": [card["thumb"]] if card["thumb"] else [],
                 })
             await asyncio.sleep(random.uniform(0.8, 1.5))
         await browser.close()
-    print(f"  [Vinted] Nuovi annunci da valutare: {len(collected)}")
+    print(f"  [Vinted] Nuovi annunci o ribassi da valutare: {len(collected)}")
     return collected
 
 
@@ -249,6 +309,9 @@ async def enrich_item(item: dict) -> dict:
 
 async def main():
     print("2. Connessione a Supabase in corso...")
+    ensure_columns()
+    await cleanup_sold_deals()
+
     with get_db() as conn, conn.cursor() as c:
         c.execute("SELECT id, user_id, config_json, lookback_days, initial_scan_done FROM searches WHERE active = 1")
         searches = c.fetchall()
@@ -256,7 +319,7 @@ async def main():
     print(f"3. Connesso! Trovate {len(searches)} ricerche attive.")
     for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
         config = SearchConfig.model_validate_json(config_json)
-        print(f"\n--- Ricerca #{search_id}: '{config.title}' (initial_scan_done={initial_scan_done}) ---")
+        print(f"\n--- Ricerca #{search_id}: '{config.title}' ---")
         market_stats = get_market_stats(search_id)
         max_pages = 2 if initial_scan_done == 0 else 1
         analyzed_count = 0
@@ -281,26 +344,35 @@ async def main():
                 item = await enrich_item(item)
                 report = await analyze_item_with_ai(item, config, market_stats)
                 if report:
-                    print(f"    -> Esito: valid={report.is_valid_match}, score={report.match_score}/10, margine={report.net_margin_eur}€")
-                if report and report.is_valid_match and report.match_score >= 6:
+                    tier = score_to_tier(report.match_score)
+                    print(f"    -> Esito: valid={report.is_valid_match}, Tier {tier} ({report.match_score}/10), margine={report.net_margin_eur}€")
+                if report and report.is_valid_match:
                     with get_db() as conn, conn.cursor() as c:
                         c.execute(
-                            """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, url, photos_json,
+                            """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, previous_price, url, photos_json,
                                match_score, pros_json, cons_json, estimated_resale, recommended_offer, net_margin, negotiation_message, created_at)
-                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                               ON CONFLICT (item_id, search_id) DO UPDATE SET
+                                 price = EXCLUDED.price,
+                                 previous_price = EXCLUDED.previous_price,
+                                 match_score = EXCLUDED.match_score,
+                                 recommended_offer = EXCLUDED.recommended_offer,
+                                 net_margin = EXCLUDED.net_margin,
+                                 negotiation_message = EXCLUDED.negotiation_message""",
                             (
-                                user_id, item["id"], search_id, config.title, item["title"], item["price"], item["url"],
-                                json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros), json.dumps(report.cons),
-                                report.estimated_resale_price, report.recommended_offer, report.net_margin_eur, report.negotiation_message,
-                                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                user_id, item["id"], search_id, config.title, item["title"], item["price"], item.get("previous_price"),
+                                item["url"], json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros),
+                                json.dumps(report.cons), report.estimated_resale_price, report.recommended_offer,
+                                report.net_margin_eur, report.negotiation_message, datetime.now().strftime("%Y-%m-%d %H:%M"),
                             ),
                         )
-                    send_telegram_alert(user_id, item, report, config.title)
+                    # Manda alert Telegram solo per Tier S e Tier A (score >= 8)
+                    if report.match_score >= 8:
+                        send_telegram_alert(user_id, item, report, config.title, price_drop_from=item.get("previous_price"))
 
         if initial_scan_done == 0:
             with get_db() as conn, conn.cursor() as c:
                 c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
-            print(f"--- Ricerca #{search_id} completata (initial_scan_done impostato a 1) ---")
 
     print("\n4. Scansione completata con successo!")
 
