@@ -86,7 +86,6 @@ def init_db():
                 UNIQUE(item_id, search_id)
             )
         """)
-        # Migrazioni sicure per Profit Tracker e Price Drop
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
@@ -143,6 +142,7 @@ class SearchConfig(BaseModel):
     search_queries: List[str]
     price_min: float
     price_max: float
+    estimated_market_avg: float
     exclude_keywords: List[str]
     vision_checklist: List[str]
 
@@ -162,7 +162,7 @@ class TelegramToggleRequest(BaseModel):
 
 
 class DealTrackRequest(BaseModel):
-    status: str  # 'open' | 'bought' | 'sold'
+    status: str
     buy_price: Optional[float] = None
     sold_price: Optional[float] = None
 
@@ -196,9 +196,11 @@ def build_search_config(user_prompt: str) -> SearchConfig:
     prompt = f"""
     Trasforma questa richiesta utente di ricerca usato su Vinted in una configurazione operativa strutturata.
     REGOLE:
-- 'search_queries': max 2 query generiche e semplici (es. 'nintendo switch').
-- 'exclude_keywords': varianti sbagliate da escludere nel titolo (es. 'lite', 'oled', 'solo scatola', 'rotta').
-- 'price_min': se non indicato imposta un minimo ragionevole (es. 20).
+- 'search_queries': max 2 query generiche e semplici (es. 'ram ddr4 32gb').
+- 'exclude_keywords': varianti sbagliate o fuori target da escludere nel titolo (es. 'sodimm', 'so-dimm', 'portatile', 'laptop', 'pc', 'solo scatola', 'rotta').
+- 'price_min': se non indicato imposta un minimo ragionevole (es. 15).
+- 'price_max': se non indicato imposta un tetto coerente per fare margine (circa il 60-70% del valore usato).
+- 'estimated_market_avg': stima realistica del prezzo medio di rivendita sull'usato in Italia (Vinted/Subito/eBay) per questo esatto bene funzionante.
     Richiesta utente: "{user_prompt}"
     """
     last_err = None
@@ -218,7 +220,7 @@ def build_search_config(user_prompt: str) -> SearchConfig:
             except Exception as e:
                 last_err = e
                 err_str = str(e)
-                if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "404", "NOT_FOUND")):
+                if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
                     continue
                 raise
         time.sleep(2)
@@ -390,14 +392,20 @@ async def api_searches(request: Request):
     with get_db() as conn, conn.cursor() as c:
         c.execute("SELECT id, raw_prompt, config_json, lookback_days, active FROM searches WHERE user_id = %s ORDER BY id DESC", (user["id"],))
         rows = c.fetchall()
-    return [
-        {
-            "id": r[0], "raw_prompt": r[1], "title": json.loads(r[2]).get("title", ""),
-            "price_min": json.loads(r[2]).get("price_min", 0), "price_max": json.loads(r[2]).get("price_max", 0),
-            "lookback_days": r[3], "active": bool(r[4]),
-        }
-        for r in rows
-    ]
+    result = []
+    for r in rows:
+        cfg = json.loads(r[2])
+        result.append({
+            "id": r[0],
+            "raw_prompt": r[1],
+            "title": cfg.get("title", ""),
+            "price_min": cfg.get("price_min", 0),
+            "price_max": cfg.get("price_max", 0),
+            "estimated_market_avg": cfg.get("estimated_market_avg"),
+            "lookback_days": r[3],
+            "active": bool(r[4]),
+        })
+    return result
 
 
 @app.post("/api/searches")
@@ -415,7 +423,13 @@ async def api_create_search(req: NewSearchRequest, request: Request):
             (user["id"], req.prompt, config.model_dump_json(), req.lookback_days),
         )
         sid = c.fetchone()[0]
-    return {"id": sid, "title": config.title}
+    return {
+        "id": sid,
+        "title": config.title,
+        "estimated_market_avg": config.estimated_market_avg,
+        "price_min": config.price_min,
+        "price_max": config.price_max,
+    }
 
 
 @app.post("/api/searches/{search_id}/toggle")
@@ -469,17 +483,16 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge { padding:3px 9px; border-radius:999px; font-size:0.76rem; font-weight:700; }
   .badge-green { background:rgba(16,185,129,.15); color:var(--green); }
   .badge-gold { background:rgba(245,158,11,.15); color:var(--gold); }
+  .badge-blue { background:rgba(14,165,233,.15); color:#38bdf8; }
   .search-item { display:flex; justify-content:space-between; align-items:center; padding:11px 12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; gap:10px; flex-wrap:wrap; }
   .hidden { display:none !important; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 
-  /* Profit Tracker Bar */
   .stats-bar { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:16px; }
   .stat-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px 16px; }
   .stat-label { font-size:0.75rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
   .stat-val { font-size:1.3rem; font-weight:800; margin-top:4px; }
 
-  /* TIER LIST BOARD */
   .tier-board { background:#161616; border:6px solid #161616; border-radius:12px; overflow:hidden; display:flex; flex-direction:column; gap:5px; box-shadow:0 12px 32px rgba(0,0,0,.45); }
   .tier-row { display:flex; min-height:112px; background:#2b2b2b; }
   .tier-label { width:86px; min-width:86px; display:flex; flex-direction:column; align-items:center; justify-content:center; font-weight:900; font-size:2rem; color:#111; user-select:none; text-align:center; padding:6px; }
@@ -494,7 +507,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .tier-items { flex:1; display:flex; flex-wrap:wrap; gap:8px; padding:8px; align-items:center; }
   .tier-empty { color:#6b7280; font-size:0.8rem; padding-left:8px; font-style:italic; }
 
-  /* TIER TILE */
   .tier-tile { width:96px; height:96px; border-radius:8px; overflow:hidden; position:relative; cursor:pointer; background:#111; border:2px solid transparent; transition:transform .14s, border-color .14s; flex-shrink:0; }
   .tier-tile:hover { transform:scale(1.06); border-color:#fff; z-index:5; }
   .tier-tile img { width:100%; height:100%; object-fit:cover; display:block; }
@@ -505,7 +517,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .tile-drop { position:absolute; top:4px; left:4px; font-size:0.65rem; font-weight:800; padding:2px 5px; border-radius:5px; background:#ef4444; color:#fff; }
   .tile-bought { border-color:#10b981; opacity:0.88; }
 
-  /* MODAL */
   .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.78); display:flex; align-items:center; justify-content:center; z-index:100; padding:16px; }
   .modal-card { background:var(--card); border:1px solid var(--border); border-radius:16px; max-width:540px; width:100%; max-height:90vh; overflow-y:auto; padding:20px; position:relative; }
   .modal-close { position:absolute; top:14px; right:14px; background:#1e293b; width:34px; height:34px; border-radius:50%; padding:0; font-size:1.1rem; }
@@ -547,7 +558,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="container">
-    <!-- PROFIT TRACKER -->
     <div class="stats-bar">
       <div class="stat-card">
         <div class="stat-label">🏆 Tier S & A Attivi</div>
@@ -578,7 +588,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <strong>➕ Nuova Ricerca AI</strong>
         <span style="font-size:0.8rem; color:var(--muted);">Scansione automatica ogni 5 min</span>
       </div>
-      <textarea id="prompt" rows="2" placeholder="Es: Nintendo Switch completa con joycon e dock sotto i 140 euro, no Lite e no rotta"></textarea>
+      <textarea id="prompt" rows="2" placeholder="Es: Kit RAM DDR4 desktop 32GB 3200MHz Corsair o G.Skill tra 25 e 65 euro, no sodimm portatile"></textarea>
       <div class="row">
         <select id="lookback" style="width:auto; margin-bottom:0;">
           <option value="3">Ultimi 3 giorni</option>
@@ -587,6 +597,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </select>
         <button id="create-btn" onclick="createSearch()">Avvia Monitoraggio</button>
       </div>
+      <div id="create-feedback" class="hidden" style="margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(16,185,129,.12); border:1px solid rgba(16,185,129,.3); color:#34d399; font-size:0.86rem;"></div>
     </div>
 
     <div class="panel">
@@ -594,7 +605,6 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="searches-list"></div>
     </div>
 
-    <!-- TIER LIST HEADER -->
     <div class="panel-header" style="margin-top:22px;">
       <div class="row">
         <h3>🏆 Tier List Affari</h3>
@@ -610,12 +620,10 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- TIER LIST BOARD -->
     <div id="tier-board" class="tier-board"></div>
   </div>
 </div>
 
-<!-- DETAIL MODAL -->
 <div id="deal-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
   <div class="modal-card" id="modal-content"></div>
 </div>
@@ -710,11 +718,18 @@ async function loadSearches() {
   box.innerHTML = '';
   list.forEach(s => {
     sel.innerHTML += `<option value="${s.id}" ${String(s.id)===prev?'selected':''}>${s.title}</option>`;
+    const avgBadge = s.estimated_market_avg
+      ? `<span class="badge badge-blue">📊 Media mercato: ${s.estimated_market_avg}€</span>`
+      : '';
     box.innerHTML += `
       <div class="search-item">
         <div>
-          <strong>${s.title}</strong> <span class="badge ${s.active?'badge-green':'badge-gold'}">${s.active?'Attiva':'In pausa'}</span>
-          <div style="font-size:0.8rem;color:var(--muted);margin-top:3px;">Budget: ${s.price_min}€ - ${s.price_max}€ · "${s.raw_prompt}"</div>
+          <div class="row">
+            <strong>${s.title}</strong>
+            <span class="badge ${s.active?'badge-green':'badge-gold'}">${s.active?'Attiva':'In pausa'}</span>
+            ${avgBadge}
+          </div>
+          <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;">Budget ricerca: ${s.price_min}€ - ${s.price_max}€ · "${s.raw_prompt}"</div>
         </div>
         <div class="row">
           <button class="secondary" onclick="toggleSearch(${s.id})">${s.active?'Pausa':'Riprendi'}</button>
@@ -728,43 +743,16 @@ async function createSearch() {
   const prompt = document.getElementById('prompt').value.trim();
   const lookback_days = parseInt(document.getElementById('lookback').value);
   const btn = document.getElementById('create-btn');
+  const fb = document.getElementById('create-feedback');
   if (!prompt) return;
   btn.disabled = true;
   btn.textContent = 'Analisi AI in corso...';
+  fb.classList.add('hidden');
   try {
-    await api('/api/searches', { method:'POST', body: JSON.stringify({prompt, lookback_days}) });
+    const res = await api('/api/searches', { method:'POST', body: JSON.stringify({prompt, lookback_days}) });
     document.getElementById('prompt').value = '';
-    await loadSearches();
-  } catch (e) {
-    alert('Errore: ' + e.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Avvia Monitoraggio';
-  }
-}
-
-async function toggleSearch(id) { await api(`/api/searches/${id}/toggle`, {method:'POST'}); loadSearches(); }
-async function deleteSearch(id) { await api(`/api/searches/${id}`, {method:'DELETE'}); loadSearches(); loadDeals(); }
-
-function updateStats(deals) {
-  const topCount = deals.filter(d => d.match_score >= 8 && d.status !== 'sold').length;
-  const boughtCount = deals.filter(d => d.status === 'bought').length;
-  const totalProfit = deals.reduce((acc, d) => {
-    if (d.status === 'sold' && d.sold_price != null && d.buy_price != null) {
-      return acc + (d.sold_price - d.buy_price);
-    }
-    return acc;
-  }, 0);
-  document.getElementById('stat-top').textContent = topCount;
-  document.getElementById('stat-bought').textContent = boughtCount;
-  const pEl = document.getElementById('stat-profit');
-  pEl.textContent = `${totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}€`;
-  pEl.style.color = totalProfit >= 0 ? 'var(--green)' : 'var(--red)';
-}
-
-async function loadDeals() {
-  const sid = document.getElementById('filter-search').value;
-  allDeals = await api(`/api/deals?sort_by=score${sid ? '&search_id='+sid : ''}`);
+    fb.innerHTML = `✅ Ricerca <b>${res.title}</b> avviata! 📊 Prezzo medio di mercato stimato: <b>${res.estimated_market_avg}€</b> (budget ricerca impostato:${res.price_min}€ - ${res.price_max}€).`; fb.classList.remove('hidden'); await loadSearches(); } catch (e) { alert('Errore: ' + e.message); } finally { btn.disabled = false; btn.textContent = 'Avvia Monitoraggio'; } }  async function toggleSearch(id) { await api(`/api/searches/${id}/toggle`, {method:'POST'}); loadSearches(); }
+async function deleteSearch(id) { await api(`/api/searches/${id}`, {method:'DELETE'}); loadSearches(); loadDeals(); }  function updateStats(deals) { const topCount = deals.filter(d => d.match_score >= 8 && d.status !== 'sold').length; const boughtCount = deals.filter(d => d.status === 'bought').length; const totalProfit = deals.reduce((acc, d) => { if (d.status === 'sold' && d.sold_price != null && d.buy_price != null) { return acc + (d.sold_price - d.buy_price); } return acc; }, 0); document.getElementById('stat-top').textContent = topCount; document.getElementById('stat-bought').textContent = boughtCount; const pEl = document.getElementById('stat-profit'); pEl.textContent = `${totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}€`; pEl.style.color = totalProfit >= 0 ? 'var(--green)' : 'var(--red)'; }  async function loadDeals() { const sid = document.getElementById('filter-search').value; allDeals = await api(`/api/deals?sort_by=score${sid ? '&search_id='+sid : ''}`);
   updateStats(allDeals);
   const board = document.getElementById('tier-board');
 
@@ -806,11 +794,11 @@ function openModal(dealId) {
     ${d.photos[0] ? `<img class="modal-img" src="${d.photos[0]}">` : ''}
     <div class="row" style="margin-bottom:8px;">
       <span class="badge badge-green">Score ${d.match_score}/10</span>
-      <span style="font-size:0.8rem;color:var(--muted);">${d.search_title} · ${d.created_at || ''}</span>
+      <span style="font-size:0.8rem;color:var(--muted);">${d.search_title} ·${d.created_at || ''}</span>
     </div>
     <h3 style="margin-bottom:10px; line-height:1.3;">${d.title}</h3>
     <div class="row" style="margin-bottom:12px;">
-      <span class="pill">💶 Richiesti: <b>${d.price}€</b> ${d.previous_price ? `<s style="color:var(--muted);font-size:0.78rem;">${d.previous_price}€</s>` : ''}</span>
+      <span class="pill">💶 Richiesti: <b>${d.price}€</b>${d.previous_price ? `<s style="color:var(--muted);font-size:0.78rem;">${d.previous_price}€</s>` : ''}</span>
       <span class="pill">🎯 Offri: <b>${d.recommended_offer}€</b></span>
       <span class="pill" style="color:var(--green);">📈 Netto st.: <b>+${d.net_margin}€</b></span>
     </div>
@@ -826,7 +814,6 @@ function openModal(dealId) {
       <button style="flex:1;" onclick="copyAndOpen(${d.id})">📋 Copia Offerta & Apri Vinted ↗</button>
     </div>
 
-    <!-- PROFIT TRACKER FORM -->
     <div style="background:#0b0f19; border:1px solid var(--border); border-radius:10px; padding:12px;">
       <div style="font-size:0.82rem; font-weight:700; margin-bottom:8px;">💰 Profit Tracker</div>
       <div class="row">
@@ -860,20 +847,7 @@ async function saveTrack(dealId) {
   const status = document.getElementById('trk-status').value;
   const buyVal = document.getElementById('trk-buy').value;
   const soldVal = document.getElementById('trk-sold').value;
-  await api(`/api/deals/${dealId}/track`, {
-    method: 'POST',
-    body: JSON.stringify({
-      status,
-      buy_price: buyVal !== '' ? parseFloat(buyVal) : null,
-      sold_price: soldVal !== '' ? parseFloat(soldVal) : null,
-    }),
-  });
-  closeModal();
-  await loadDeals();
-}
-
-async function removeDeal(dealId) {
-  await api(`/api/deals/${dealId}`, { method: 'DELETE' });
+  await api(`/api/deals/${dealId}/track`, { method: 'POST', body: JSON.stringify({ status, buy_price: buyVal !== '' ? parseFloat(buyVal) : null, sold_price: soldVal !== '' ? parseFloat(soldVal) : null, }), }); closeModal(); await loadDeals(); }  async function removeDeal(dealId) { await api(`/api/deals/${dealId}`, { method: 'DELETE' });
   closeModal();
   await loadDeals();
 }
