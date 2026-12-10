@@ -34,6 +34,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 15000}
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 MAX_CANDIDATES_PER_SEARCH = 6
 CONCURRENCY_LIMIT = 2
+EMPTY_RUNS_THRESHOLD = 12  # ~1 ora a vuoto (12 giri da 5 min)
 QUOTA_EXHAUSTED_ALL = False
 
 
@@ -45,6 +46,14 @@ class SearchConfig(BaseModel):
     estimated_market_avg: Optional[float] = None
     exclude_keywords: List[str]
     vision_checklist: List[str]
+
+
+class SearchSuggestion(BaseModel):
+    reason: str
+    suggested_queries: List[str]
+    suggested_price_min: float
+    suggested_price_max: float
+    suggested_excludes: List[str]
 
 
 class DealReport(BaseModel):
@@ -68,6 +77,8 @@ def ensure_columns():
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS previous_price REAL DEFAULT NULL")
+        c.execute("ALTER TABLE searches ADD COLUMN IF NOT EXISTS empty_runs INTEGER DEFAULT 0")
+        c.execute("ALTER TABLE searches ADD COLUMN IF NOT EXISTS ai_suggestion_json TEXT DEFAULT NULL")
 
 
 def score_to_tier(score: int) -> str:
@@ -109,6 +120,56 @@ def download_and_resize_image(url: str) -> Optional[Image.Image]:
             return img
     except Exception:
         pass
+    return None
+
+
+async def generate_search_suggestion(raw_prompt: str, config: SearchConfig, raw_found_count: int) -> Optional[SearchSuggestion]:
+    global QUOTA_EXHAUSTED_ALL
+    if QUOTA_EXHAUSTED_ALL:
+        return None
+
+    situation = (
+        "Vinted non sta restituendo nessun nuovo annuncio per queste query (probabilmente query troppo lunghe o specifiche rispetto a come scrivono i venditori)."
+        if raw_found_count == 0
+        else f"Vinted ha trovato {raw_found_count} annunci ma nessuno ha superato i filtri di prezzo/esclusione o il margine minimo di rivendita."
+    )
+
+    prompt = f"""
+    Sei un esperto di ricerche su Vinted Italia. Una ricerca automatica gira a vuoto da oltre un'ora senza trovare affari validi.
+    Richiesta originale utente: "{raw_prompt}"
+    Configurazione attuale:
+    - Query: {json.dumps(config.search_queries, ensure_ascii=False)}
+    - Prezzo Min/Max: {config.price_min}€ - {config.price_max}€
+    - Esclusioni: {json.dumps(config.exclude_keywords, ensure_ascii=False)}
+    Situazione osservata: {situation}
+
+    Proponi una modifica concreta e più efficace:
+    - 'reason': spiegazione chiara in 1 frase del perché non sta trovando nulla (es. query troppo lunga, tetto di prezzo troppo basso, o esclusioni che tagliano troppo).
+    - 'suggested_queries': 2 query più ampie e naturali come le scrivono davvero gli utenti su Vinted (max 2-3 parole ciascuna).
+    - 'suggested_price_min' e 'suggested_price_max': fascia di prezzo più realistica per intercettare annunci trattabili.
+    - 'suggested_excludes': lista pulita solo delle parole davvero dannose (non escludere parole utili).
+    """
+
+    for model_name in MODELS_PRIORITY:
+        def _call(m=model_name):
+            resp = ai_client.models.generate_content(
+                model=m,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=SearchSuggestion,
+                    temperature=0.3,
+                ),
+            )
+            return SearchSuggestion.model_validate_json(resp.text)
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_call), timeout=14)
+        except Exception as e:
+            err_str = str(e)
+            if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404", "NOT_FOUND")):
+                continue
+            break
     return None
 
 
@@ -158,7 +219,6 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
 
         try:
             report = await asyncio.wait_for(asyncio.to_thread(_call), timeout=16)
-            # Guardia di sicurezza sul limite minimo di offerta Vinted (65% del prezzo richiesto)
             if item["price"] > 0:
                 min_allowed_offer = round(item["price"] * 0.65, 2)
                 if report.recommended_offer < min_allowed_offer:
@@ -350,17 +410,17 @@ async def enrich_item(item: dict) -> dict:
     return item
 
 
-async def process_candidate(sem: asyncio.Semaphore, idx: int, total: int, item: dict, user_id: int, search_id: int, config: SearchConfig, market_stats: dict):
+async def process_candidate(sem: asyncio.Semaphore, idx: int, total: int, item: dict, user_id: int, search_id: int, config: SearchConfig, market_stats: dict) -> bool:
     if QUOTA_EXHAUSTED_ALL:
-        return
+        return False
     async with sem:
         if QUOTA_EXHAUSTED_ALL:
-            return
+            return False
         print(f"  [AI {idx}/{total}] Analizzo: '{item['title'][:45]}' ({item['price']}€)")
         item = await enrich_item(item)
         report = await analyze_item_with_ai(item, config, market_stats)
         if not report:
-            return
+            return False
         tier = score_to_tier(report.match_score)
         print(f"    -> Esito [{idx}/{total}]: valid={report.is_valid_match}, Tier {tier} ({report.match_score}/10), margine={report.net_margin_eur}€")
         if report.is_valid_match:
@@ -385,6 +445,8 @@ async def process_candidate(sem: asyncio.Semaphore, idx: int, total: int, item: 
                 )
             if report.match_score >= 8:
                 send_telegram_alert(user_id, item, report, config.title, price_drop_from=item.get("previous_price"))
+            return True
+        return False
 
 
 async def main():
@@ -394,24 +456,30 @@ async def main():
     await cleanup_sold_deals()
 
     with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT id, user_id, config_json, lookback_days, initial_scan_done FROM searches WHERE active = 1")
+        c.execute("""
+            SELECT id, user_id, raw_prompt, config_json, lookback_days, initial_scan_done,
+                   COALESCE(empty_runs, 0), ai_suggestion_json
+            FROM searches WHERE active = 1
+        """)
         searches = c.fetchall()
 
     print(f"3. Connesso! Trovate {len(searches)} ricerche attive.")
     sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
-    for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
+    for search_id, user_id, raw_prompt, config_json, lookback_days, initial_scan_done, empty_runs, ai_suggestion_json in searches:
         if QUOTA_EXHAUSTED_ALL:
             break
         config = SearchConfig.model_validate_json(config_json)
-        print(f"\n--- Ricerca #{search_id}: '{config.title}' ---")
+        print(f"\n--- Ricerca #{search_id}: '{config.title}' (giri a vuoto: {empty_runs}) ---")
         market_stats = get_market_stats(search_id)
         max_pages = 2 if initial_scan_done == 0 else 1
         candidates = []
         all_seen_rows = []
+        raw_found_total = 0
 
         for query in config.search_queries:
             items = await scrape_vinted_pages(query, config.price_min, config.price_max, search_id, max_pages=max_pages)
+            raw_found_total += len(items)
             for item in items:
                 all_seen_rows.append((item["id"], search_id, item["price"]))
                 if any(b.lower() in item["title"].lower() for b in config.exclude_keywords):
@@ -428,16 +496,33 @@ async def main():
                     all_seen_rows,
                 )
 
+        valid_found = 0
         if candidates and not QUOTA_EXHAUSTED_ALL:
             tasks = [
                 process_candidate(sem, i + 1, len(candidates), item, user_id, search_id, config, market_stats)
                 for i, item in enumerate(candidates)
             ]
-            await asyncio.gather(*tasks)
+            results = await asyncio.gather(*tasks)
+            valid_found = sum(1 for r in results if r)
 
-        if initial_scan_done == 0:
-            with get_db() as conn, conn.cursor() as c:
+        with get_db() as conn, conn.cursor() as c:
+            if initial_scan_done == 0:
                 c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
+
+            if valid_found > 0:
+                c.execute("UPDATE searches SET empty_runs = 0, ai_suggestion_json = NULL WHERE id = %s", (search_id,))
+            else:
+                new_empty = empty_runs + 1
+                c.execute("UPDATE searches SET empty_runs = %s WHERE id = %s", (new_empty, search_id))
+                if new_empty >= EMPTY_RUNS_THRESHOLD and not ai_suggestion_json and not QUOTA_EXHAUSTED_ALL:
+                    print(f"  [Auto-Tune] Genero suggerimento AI per ricerca #{search_id} dopo {new_empty} giri a vuoto...")
+                    sugg = await generate_search_suggestion(raw_prompt or config.title, config, raw_found_total)
+                    if sugg:
+                        c.execute(
+                            "UPDATE searches SET ai_suggestion_json = %s WHERE id = %s",
+                            (sugg.model_dump_json(), search_id),
+                        )
+                        print(f"  [Auto-Tune] Suggerimento salvato per '{config.title}'!")
 
     print(f"\n4. Scansione completata in {time.time() - t0:.1f}s!")
 
