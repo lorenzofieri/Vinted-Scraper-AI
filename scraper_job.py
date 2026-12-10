@@ -32,8 +32,9 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 15000})
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-MAX_CANDIDATES_PER_SEARCH = 15
-CONCURRENCY_LIMIT = 3
+MAX_CANDIDATES_PER_SEARCH = 6
+CONCURRENCY_LIMIT = 2
+QUOTA_EXHAUSTED_ALL = False
 
 
 class SearchConfig(BaseModel):
@@ -41,6 +42,7 @@ class SearchConfig(BaseModel):
     search_queries: List[str]
     price_min: float
     price_max: float
+    estimated_market_avg: Optional[float] = None
     exclude_keywords: List[str]
     vision_checklist: List[str]
 
@@ -111,15 +113,21 @@ def download_and_resize_image(url: str) -> Optional[Image.Image]:
 
 
 async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: dict) -> Optional[DealReport]:
+    global QUOTA_EXHAUSTED_ALL
+    if QUOTA_EXHAUSTED_ALL:
+        return None
+
     photo_urls = item.get("photos", [])[:4]
     downloaded_imgs = await asyncio.gather(*[asyncio.to_thread(download_and_resize_image, u) for u in photo_urls])
     contents = [img for img in downloaded_imgs if img is not None]
 
-    stats_text = (
-        f"Mediana mercato su {market_stats['count']} annunci: {market_stats['median']}€ (25° percentile: {market_stats['p25']}€)."
-        if market_stats["median"]
-        else "Basati sui prezzi dell'usato in Italia."
-    )
+    if market_stats["median"]:
+        stats_text = f"Mediana osservata su {market_stats['count']} annunci: {market_stats['median']}€ (25° percentile: {market_stats['p25']}€)."
+    elif config.estimated_market_avg:
+        stats_text = f"Prezzo medio stimato dell'usato in Italia per questo bene: {config.estimated_market_avg}€."
+    else:
+        stats_text = "Basati sui prezzi reali dell'usato in Italia."
+
     prompt = f"""
     Sei un esperto di flipping sull'usato (Vinted Italia). Analizza questo annuncio.
     Assegna match_score da 1 a 10 (10 = affare imperdibile Tier S, 8-9 = ottimo affare Tier A, 6-7 = discreto, <=5 = margine basso o difetti).
@@ -130,6 +138,7 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
     """
     contents.append(prompt)
 
+    quota_errors = 0
     for model_name in MODELS_PRIORITY:
         def _call(m=model_name):
             resp = ai_client.models.generate_content(
@@ -147,11 +156,17 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
             return await asyncio.wait_for(asyncio.to_thread(_call), timeout=16)
         except Exception as e:
             err_str = str(e)
-            if "503" in err_str or "UNAVAILABLE" in err_str or "Timeout" in type(e).__name__:
-                print(f"  [~] {model_name} occupato su '{item['title'][:30]}', provo fallback...")
+            if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404", "NOT_FOUND")) or "Timeout" in type(e).__name__:
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    quota_errors += 1
+                print(f"  [~] {model_name} non disponibile su '{item['title'][:30]}', provo fallback...")
                 continue
             print(f"  [!] Errore Gemini ({model_name}) su '{item['title'][:30]}': {e}")
             break
+
+    if quota_errors >= len(MODELS_PRIORITY):
+        QUOTA_EXHAUSTED_ALL = True
+        print("  [STOP] Quota giornaliera esaurita su tutti i modelli Gemini fino al reset delle 09:00.")
     return None
 
 
@@ -322,7 +337,11 @@ async def enrich_item(item: dict) -> dict:
 
 
 async def process_candidate(sem: asyncio.Semaphore, idx: int, total: int, item: dict, user_id: int, search_id: int, config: SearchConfig, market_stats: dict):
+    if QUOTA_EXHAUSTED_ALL:
+        return
     async with sem:
+        if QUOTA_EXHAUSTED_ALL:
+            return
         print(f"  [AI {idx}/{total}] Analizzo: '{item['title'][:45]}' ({item['price']}€)")
         item = await enrich_item(item)
         report = await analyze_item_with_ai(item, config, market_stats)
@@ -368,6 +387,8 @@ async def main():
     sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
     for search_id, user_id, config_json, lookback_days, initial_scan_done in searches:
+        if QUOTA_EXHAUSTED_ALL:
+            break
         config = SearchConfig.model_validate_json(config_json)
         print(f"\n--- Ricerca #{search_id}: '{config.title}' ---")
         market_stats = get_market_stats(search_id)
@@ -393,7 +414,7 @@ async def main():
                     all_seen_rows,
                 )
 
-        if candidates:
+        if candidates and not QUOTA_EXHAUSTED_ALL:
             tasks = [
                 process_candidate(sem, i + 1, len(candidates), item, user_id, search_id, config, market_stats)
                 for i, item in enumerate(candidates)
@@ -404,7 +425,7 @@ async def main():
             with get_db() as conn, conn.cursor() as c:
                 c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
 
-    print(f"\n4. Scansione completata con successo in {time.time() - t0:.1f}s!")
+    print(f"\n4. Scansione completata in {time.time() - t0:.1f}s!")
 
 
 if __name__ == "__main__":
