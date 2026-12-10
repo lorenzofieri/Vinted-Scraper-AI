@@ -147,6 +147,19 @@ class SearchConfig(BaseModel):
     vision_checklist: List[str]
 
 
+class PriceCheckResult(BaseModel):
+    product_name: str
+    used_price_min: float
+    used_price_avg: float
+    used_price_max: float
+    recommended_buy_min: float
+    recommended_buy_max: float
+    expected_net_profit: float
+    suggested_queries: List[str]
+    suggested_excludes: List[str]
+    market_notes: str
+
+
 class AuthRequest(BaseModel):
     email: str
     password: str
@@ -155,6 +168,19 @@ class AuthRequest(BaseModel):
 class NewSearchRequest(BaseModel):
     prompt: str
     lookback_days: int = 7
+
+
+class UpdateSearchRequest(BaseModel):
+    title: str
+    search_queries: List[str]
+    price_min: float
+    price_max: float
+    exclude_keywords: List[str]
+    lookback_days: int = 7
+
+
+class PriceCheckRequest(BaseModel):
+    query: str
 
 
 class TelegramToggleRequest(BaseModel):
@@ -192,6 +218,33 @@ def get_current_user(request: Request) -> dict:
     }
 
 
+def _call_gemini_json(prompt: str, schema_cls, use_search: bool = False):
+    last_err = None
+    tools_cfg = [types.Tool(google_search=types.GoogleSearch())] if use_search else None
+    for attempt in range(2):
+        for model_name in MODELS_PRIORITY:
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=schema_cls,
+                        temperature=0.2,
+                        tools=tools_cfg,
+                    ),
+                )
+                return schema_cls.model_validate_json(response.text)
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
+                    continue
+                raise
+        time.sleep(2)
+    raise last_err
+
+
 def build_search_config(user_prompt: str) -> SearchConfig:
     prompt = f"""
     Trasforma questa richiesta utente di ricerca usato su Vinted in una configurazione operativa strutturata.
@@ -203,28 +256,30 @@ def build_search_config(user_prompt: str) -> SearchConfig:
 - 'estimated_market_avg': stima realistica del prezzo medio di rivendita sull'usato in Italia (Vinted/Subito/eBay) per questo esatto bene funzionante.
     Richiesta utente: "{user_prompt}"
     """
-    last_err = None
-    for attempt in range(2):
-        for model_name in MODELS_PRIORITY:
-            try:
-                response = ai_client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=SearchConfig,
-                        temperature=0.2,
-                    ),
-                )
-                return SearchConfig.model_validate_json(response.text)
-            except Exception as e:
-                last_err = e
-                err_str = str(e)
-                if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
-                    continue
-                raise
-        time.sleep(2)
-    raise last_err
+    return _call_gemini_json(prompt, SearchConfig, use_search=False)
+
+
+def estimate_market_price(product_query: str) -> PriceCheckResult:
+    prompt = f"""
+    Analizza il mercato attuale dell'usato in Italia ed Europa (Vinted, Subito.it, eBay venduti) per questo prodotto:
+    "{product_query}"
+
+    Fornisci una valutazione realistica e aggiornata per un reseller che compra su Vinted e rivende:
+    - 'product_name': nome pulito e preciso del prodotto analizzato.
+    - 'used_price_min': prezzo minimo realistico dell'usato funzionante (non rotto).
+    - 'used_price_avg': prezzo medio reale a cui si chiudono le vendite sull'usato.
+    - 'used_price_max': prezzo massimo per esemplari pari al nuovo / con scatola.
+    - 'recommended_buy_min': prezzo minimo da impostare nel filtro di ricerca Vinted (per tagliare fuori annunci civetta, scatole vuote o componenti inferiori).
+    - 'recommended_buy_max': prezzo massimo di acquisto consigliato su Vinted per fare un buon margine di rivendita (circa 55-65% del prezzo medio usato).
+    - 'expected_net_profit': guadagno netto stimato rivendendo al prezzo medio.
+    - 'suggested_queries': 2 query semplici e brevi da usare su Vinted (es. ["ram ddr4 32gb", "ddr4 32gb"]).
+    - 'suggested_excludes': parole chiave da escludere per evitare falsi positivi (es. ["rotta", "solo scatola", "sodimm"]).
+    - 'market_notes': 2-3 righe pratiche su liquidità, velocità di rivendita e a cosa fare attenzione nelle foto.
+    """
+    try:
+        return _call_gemini_json(prompt, PriceCheckResult, use_search=True)
+    except Exception:
+        return _call_gemini_json(prompt, PriceCheckResult, use_search=False)
 
 
 app = FastAPI(title="Vinted AI Scout")
@@ -337,6 +392,21 @@ async def api_telegram_webhook(request: Request):
     return {"ok": True}
 
 
+@app.post("/api/price-check")
+async def api_price_check(req: PriceCheckRequest, request: Request):
+    get_current_user(request)
+    if not ai_client:
+        raise HTTPException(status_code=500, detail="Chiave GEMINI_API_KEY mancante su Vercel.")
+    q = req.query.strip()
+    if len(q) < 2:
+        raise HTTPException(status_code=400, detail="Inserisci il nome del prodotto da analizzare.")
+    try:
+        res = await asyncio.to_thread(estimate_market_price, q)
+        return res.model_dump()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Errore analisi prezzi: {str(e)}")
+
+
 @app.get("/api/deals")
 async def api_deals(request: Request, sort_by: str = "score", search_id: Optional[int] = None):
     user = get_current_user(request)
@@ -399,6 +469,8 @@ async def api_searches(request: Request):
             "id": r[0],
             "raw_prompt": r[1],
             "title": cfg.get("title", ""),
+            "search_queries": cfg.get("search_queries", []),
+            "exclude_keywords": cfg.get("exclude_keywords", []),
             "price_min": cfg.get("price_min", 0),
             "price_max": cfg.get("price_max", 0),
             "estimated_market_avg": cfg.get("estimated_market_avg"),
@@ -430,6 +502,27 @@ async def api_create_search(req: NewSearchRequest, request: Request):
         "price_min": config.price_min,
         "price_max": config.price_max,
     }
+
+
+@app.put("/api/searches/{search_id}")
+async def api_update_search(search_id: int, req: UpdateSearchRequest, request: Request):
+    user = get_current_user(request)
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT config_json FROM searches WHERE id = %s AND user_id = %s", (search_id, user["id"]))
+        row = c.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ricerca non trovata")
+        cfg = json.loads(row[0])
+        cfg["title"] = req.title.strip() or cfg.get("title", "")
+        cfg["search_queries"] = [q.strip() for q in req.search_queries if q.strip()]
+        cfg["exclude_keywords"] = [k.strip() for k in req.exclude_keywords if k.strip()]
+        cfg["price_min"] = req.price_min
+        cfg["price_max"] = req.price_max
+        c.execute(
+            "UPDATE searches SET config_json = %s, lookback_days = %s WHERE id = %s AND user_id = %s",
+            (json.dumps(cfg, ensure_ascii=False), req.lookback_days, search_id, user["id"]),
+        )
+    return {"ok": True}
 
 
 @app.post("/api/searches/{search_id}/toggle")
@@ -487,6 +580,17 @@ HTML_PAGE = """<!DOCTYPE html>
   .search-item { display:flex; justify-content:space-between; align-items:center; padding:11px 12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; gap:10px; flex-wrap:wrap; }
   .hidden { display:none !important; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+
+  /* Tabs */
+  .nav-tabs { display:flex; gap:8px; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+  .nav-tab { background:#131a2a; color:var(--muted); border:1px solid var(--border); padding:9px 16px; border-radius:10px; font-weight:700; }
+  .nav-tab.active { background:var(--accent); color:#fff; border-color:var(--accent-hover); }
+
+  /* Price Checker Grid */
+  .pc-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; margin:14px 0; }
+  .pc-box { background:#0b0f19; border:1px solid var(--border); border-radius:10px; padding:12px; }
+  .pc-box small { color:var(--muted); font-size:0.73rem; display:block; margin-bottom:4px; }
+  .pc-box strong { font-size:1.15rem; }
 
   .stats-bar { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:16px; }
   .stat-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px 16px; }
@@ -558,78 +662,139 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="container">
-    <div class="stats-bar">
-      <div class="stat-card">
-        <div class="stat-label">🏆 Tier S & A Attivi</div>
-        <div class="stat-val" id="stat-top">0</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">🛍️ Presi / In Rivendita</div>
-        <div class="stat-val" id="stat-bought">0</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">💰 Profitto Netto Reale</div>
-        <div class="stat-val" id="stat-profit" style="color:var(--green);">+0.00€</div>
-      </div>
+    <!-- NAV TABS -->
+    <div class="nav-tabs">
+      <button id="tab-btn-scout" class="nav-tab active" onclick="switchTab('scout')">🏆 Scout & Tier List</button>
+      <button id="tab-btn-price" class="nav-tab" onclick="switchTab('price')">📊 Price Checker (Valuta Mercato)</button>
     </div>
 
-    <div class="panel">
-      <div class="panel-header" style="margin-bottom:0;">
-        <div>
-          <strong>📲 Notifiche Telegram</strong>
-          <div style="font-size:0.83rem; color:var(--muted);" id="tg-status-text">Verifica stato...</div>
+    <!-- TAB 1: SCOUT -->
+    <div id="tab-scout">
+      <div class="stats-bar">
+        <div class="stat-card">
+          <div class="stat-label">🏆 Tier S & A Attivi</div>
+          <div class="stat-val" id="stat-top">0</div>
         </div>
-        <div class="row" id="tg-actions"></div>
+        <div class="stat-card">
+          <div class="stat-label">🛍️ Presi / In Rivendita</div>
+          <div class="stat-val" id="stat-bought">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">💰 Profitto Netto Reale</div>
+          <div class="stat-val" id="stat-profit" style="color:var(--green);">+0.00€</div>
+        </div>
       </div>
+
+      <div class="panel">
+        <div class="panel-header" style="margin-bottom:0;">
+          <div>
+            <strong>📲 Notifiche Telegram</strong>
+            <div style="font-size:0.83rem; color:var(--muted);" id="tg-status-text">Verifica stato...</div>
+          </div>
+          <div class="row" id="tg-actions"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <strong>➕ Nuova Ricerca AI</strong>
+          <span style="font-size:0.8rem; color:var(--muted);">Scansione automatica ogni 5 min</span>
+        </div>
+        <textarea id="prompt" rows="2" placeholder="Es: Kit RAM DDR4 desktop 32GB 3200MHz Corsair o G.Skill tra 25 e 75 euro, no sodimm portatile"></textarea>
+        <div class="row">
+          <select id="lookback" style="width:auto; margin-bottom:0;">
+            <option value="3">Ultimi 3 giorni</option>
+            <option value="7" selected>Ultimi 7 giorni</option>
+            <option value="14">Ultimi 14 giorni</option>
+          </select>
+          <button id="create-btn" onclick="createSearch()">Avvia Monitoraggio</button>
+        </div>
+        <div id="create-feedback" class="hidden" style="margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(16,185,129,.12); border:1px solid rgba(16,185,129,.3); color:#34d399; font-size:0.86rem;"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header"><strong>📂 Le tue ricerche attive</strong></div>
+        <div id="searches-list"></div>
+      </div>
+
+      <div class="panel-header" style="margin-top:22px;">
+        <div class="row">
+          <h3>🏆 Tier List Affari</h3>
+          <span style="font-size:0.78rem; color:var(--muted); display:flex; align-items:center; gap:5px;">
+            <span class="live-dot"></span> Live (30s)
+          </span>
+        </div>
+        <div class="row">
+          <select id="filter-search" style="width:auto; margin-bottom:0;" onchange="loadDeals()">
+            <option value="">Tutte le ricerche</option>
+          </select>
+          <button class="secondary" style="padding:9px 12px;" onclick="loadDeals()">↻ Aggiorna</button>
+        </div>
+      </div>
+
+      <div id="tier-board" class="tier-board"></div>
     </div>
 
-    <div class="panel">
-      <div class="panel-header">
-        <strong>➕ Nuova Ricerca AI</strong>
-        <span style="font-size:0.8rem; color:var(--muted);">Scansione automatica ogni 5 min</span>
-      </div>
-      <textarea id="prompt" rows="2" placeholder="Es: Kit RAM DDR4 desktop 32GB 3200MHz Corsair o G.Skill tra 25 e 65 euro, no sodimm portatile"></textarea>
-      <div class="row">
-        <select id="lookback" style="width:auto; margin-bottom:0;">
-          <option value="3">Ultimi 3 giorni</option>
-          <option value="7" selected>Ultimi 7 giorni</option>
-          <option value="14">Ultimi 14 giorni</option>
-        </select>
-        <button id="create-btn" onclick="createSearch()">Avvia Monitoraggio</button>
-      </div>
-      <div id="create-feedback" class="hidden" style="margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(16,185,129,.12); border:1px solid rgba(16,185,129,.3); color:#34d399; font-size:0.86rem;"></div>
-    </div>
+    <!-- TAB 2: PRICE CHECKER -->
+    <div id="tab-price" class="hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <strong>📊 Price Checker & Calcolatore Margini</strong>
+          <span style="font-size:0.8rem; color:var(--muted);">Controlla il valore reale prima di impostare una ricerca</span>
+        </div>
+        <div class="row" style="align-items:stretch;">
+          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. RAM DDR4 32GB Corsair Vengeance 3200MHz, Nintendo Switch OLED, Logitech G Pro X Superlight...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
+          <button id="pc-btn" onclick="runPriceCheck()">🔍 Valuta Prezzi</button>
+        </div>
 
-    <div class="panel">
-      <div class="panel-header"><strong>📂 Le tue ricerche attive</strong></div>
-      <div id="searches-list"></div>
-    </div>
+        <div id="pc-result" class="hidden" style="margin-top:18px; border-top:1px solid var(--border); padding-top:16px;">
+          <div class="panel-header">
+            <h3 id="pc-title" style="color:var(--accent-hover);"></h3>
+            <span class="badge badge-green" id="pc-profit-badge"></span>
+          </div>
 
-    <div class="panel-header" style="margin-top:22px;">
-      <div class="row">
-        <h3>🏆 Tier List Affari</h3>
-        <span style="font-size:0.78rem; color:var(--muted); display:flex; align-items:center; gap:5px;">
-          <span class="live-dot"></span> Live (30s)
-        </span>
-      </div>
-      <div class="row">
-        <select id="filter-search" style="width:auto; margin-bottom:0;" onchange="loadDeals()">
-          <option value="">Tutte le ricerche</option>
-        </select>
-        <button class="secondary" style="padding:9px 12px;" onclick="loadDeals()">↻ Aggiorna</button>
+          <div class="pc-grid">
+            <div class="pc-box">
+              <small>📉 Minimo Usato</small>
+              <strong id="pc-min"></strong>
+            </div>
+            <div class="pc-box" style="border-color:var(--accent-hover);">
+              <small>📊 Prezzo Medio Usato</small>
+              <strong id="pc-avg" style="color:#38bdf8;"></strong>
+            </div>
+            <div class="pc-box">
+              <small>📈 Massimo Usato</small>
+              <strong id="pc-max"></strong>
+            </div>
+            <div class="pc-box" style="border-color:var(--green);">
+              <small>🎯 Budget Acquisto Bot</small>
+              <strong id="pc-buy-range" style="color:var(--green);"></strong>
+            </div>
+          </div>
+
+          <p id="pc-notes" style="font-size:0.88rem; color:var(--muted); line-height:1.5; margin-bottom:12px;"></p>
+
+          <div style="font-size:0.83rem; color:var(--muted); margin-bottom:14px;">
+            <div><b>Query Vinted consigliate:</b> <span id="pc-queries" style="color:var(--text);"></span></div>
+            <div style="margin-top:4px;"><b>Esclusioni consigliate:</b> <span id="pc-excludes" style="color:var(--text);"></span></div>
+          </div>
+
+          <button onclick="applyPriceCheckToSearch()">➕ Crea Ricerca con questi Parametri</button>
+        </div>
       </div>
     </div>
-
-    <div id="tier-board" class="tier-board"></div>
   </div>
 </div>
 
+<!-- DETAIL / EDIT MODAL -->
 <div id="deal-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
   <div class="modal-card" id="modal-content"></div>
 </div>
 
 <script>
 let allDeals = [];
+let allSearches = [];
+let lastPriceCheck = null;
 
 const TIERS = [
   { key: 'S', label: 'S', sub: 'TOP 10/10', test: d => d.match_score >= 10 },
@@ -640,6 +805,13 @@ const TIERS = [
   { key: 'E', label: 'E', sub: '3-4/10',   test: d => d.match_score >= 3 && d.match_score <= 4 },
   { key: 'F', label: 'F', sub: '1-2/10',   test: d => d.match_score <= 2 },
 ];
+
+function switchTab(tab) {
+  document.getElementById('tab-scout').classList.toggle('hidden', tab !== 'scout');
+  document.getElementById('tab-price').classList.toggle('hidden', tab !== 'price');
+  document.getElementById('tab-btn-scout').classList.toggle('active', tab === 'scout');
+  document.getElementById('tab-btn-price').classList.toggle('active', tab === 'price');
+}
 
 async function api(url, opts={}) {
   const res = await fetch(url, { headers:{'Content-Type':'application/json'}, ...opts });
@@ -705,18 +877,55 @@ function renderTelegram(me) {
   }
 }
 
+async function runPriceCheck() {
+  const query = document.getElementById('pc-input').value.trim();
+  const btn = document.getElementById('pc-btn');
+  const box = document.getElementById('pc-result');
+  if (!query) return;
+  btn.disabled = true;
+  btn.textContent = 'Analisi mercato...';
+  try {
+    const data = await api('/api/price-check', { method:'POST', body: JSON.stringify({query}) });
+    lastPriceCheck = data;
+    document.getElementById('pc-title').textContent = data.product_name;
+    document.getElementById('pc-profit-badge').textContent = `Margine stimato: +${data.expected_net_profit}€`;
+    document.getElementById('pc-min').textContent = `${data.used_price_min}€`;
+    document.getElementById('pc-avg').textContent = `${data.used_price_avg}€`;
+    document.getElementById('pc-max').textContent = `${data.used_price_max}€`;
+    document.getElementById('pc-buy-range').textContent = `${data.recommended_buy_min}€ - ${data.recommended_buy_max}€`;
+    document.getElementById('pc-notes').textContent = data.market_notes;
+    document.getElementById('pc-queries').textContent = (data.suggested_queries || []).join(', ');
+    document.getElementById('pc-excludes').textContent = (data.suggested_excludes || []).join(', ');
+    box.classList.remove('hidden');
+  } catch (e) {
+    alert('Errore: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔍 Valuta Prezzi';
+  }
+}
+
+function applyPriceCheckToSearch() {
+  if (!lastPriceCheck) return;
+  const p = lastPriceCheck;
+  const promptText = `${p.product_name} tra ${p.recommended_buy_min} e ${p.recommended_buy_max} euro, escludi ${(p.suggested_excludes || []).join(' ')}`;
+  switchTab('scout');
+  document.getElementById('prompt').value = promptText;
+  document.getElementById('prompt').focus();
+}
+
 async function loadSearches() {
-  const list = await api('/api/searches');
+  allSearches = await api('/api/searches');
   const box = document.getElementById('searches-list');
   const sel = document.getElementById('filter-search');
   const prev = sel.value;
   sel.innerHTML = '<option value="">Tutte le ricerche</option>';
-  if (!list.length) {
+  if (!allSearches.length) {
     box.innerHTML = '<p style="color:var(--muted);font-size:0.88rem;">Nessuna ricerca attiva. Creane una qui sopra!</p>';
     return;
   }
   box.innerHTML = '';
-  list.forEach(s => {
+  allSearches.forEach(s => {
     sel.innerHTML += `<option value="${s.id}" ${String(s.id)===prev?'selected':''}>${s.title}</option>`;
     const avgBadge = s.estimated_market_avg
       ? `<span class="badge badge-blue">📊 Media mercato: ${s.estimated_market_avg}€</span>`
@@ -729,14 +938,59 @@ async function loadSearches() {
             <span class="badge ${s.active?'badge-green':'badge-gold'}">${s.active?'Attiva':'In pausa'}</span>
             ${avgBadge}
           </div>
-          <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;">Budget ricerca: ${s.price_min}€ - ${s.price_max}€ · "${s.raw_prompt}"</div>
+          <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;">
+            Budget: <b>${s.price_min}€ - ${s.price_max}€</b> · Query: ${(s.search_queries||[]).join(', ')}
+          </div>
         </div>
         <div class="row">
+          <button class="secondary" onclick="openEditSearch(${s.id})">✏️ Modifica</button>
           <button class="secondary" onclick="toggleSearch(${s.id})">${s.active?'Pausa':'Riprendi'}</button>
           <button class="danger" onclick="deleteSearch(${s.id})">Elimina</button>
         </div>
       </div>`;
   });
+}
+
+function openEditSearch(id) {
+  const s = allSearches.find(x => x.id === id);
+  if (!s) return;
+  const m = document.getElementById('modal-content');
+  m.innerHTML = `
+    <button class="modal-close" onclick="closeModal()">✕</button>
+    <h3 style="margin-bottom:14px;">✏️ Modifica Ricerca</h3>
+    <label style="font-size:0.8rem;color:var(--muted);">Titolo ricerca</label>
+    <input id="ed-title" type="text" value="${s.title.replace(/"/g,'&quot;')}">
+    <div class="row">
+      <div style="flex:1;">
+        <label style="font-size:0.8rem;color:var(--muted);">Prezzo Min (€)</label>
+        <input id="ed-min" type="number" step="1" value="${s.price_min}">
+      </div>
+      <div style="flex:1;">
+        <label style="font-size:0.8rem;color:var(--muted);">Prezzo Max (€)</label>
+        <input id="ed-max" type="number" step="1" value="${s.price_max}">
+      </div>
+    </div>
+    <label style="font-size:0.8rem;color:var(--muted);">Query Vinted (separate da virgola, max 2)</label>
+    <input id="ed-queries" type="text" value="${(s.search_queries||[]).join(', ')}">
+    <label style="font-size:0.8rem;color:var(--muted);">Parole da escludere nel titolo (separate da virgola)</label>
+    <textarea id="ed-excludes" rows="2">${(s.exclude_keywords||[]).join(', ')}</textarea>
+    <button style="width:100%;" onclick="saveEditSearch(${s.id}, ${s.lookback_days})">💾 Salva Modifiche</button>
+  `;
+  document.getElementById('deal-modal').classList.remove('hidden');
+}
+
+async function saveEditSearch(id, lookback_days) {
+  const title = document.getElementById('ed-title').value;
+  const price_min = parseFloat(document.getElementById('ed-min').value) || 0;
+  const price_max = parseFloat(document.getElementById('ed-max').value) || 100;
+  const search_queries = document.getElementById('ed-queries').value.split(',').map(x => x.trim()).filter(Boolean);
+  const exclude_keywords = document.getElementById('ed-excludes').value.split(',').map(x => x.trim()).filter(Boolean);
+  await api(`/api/searches/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify({ title, price_min, price_max, search_queries, exclude_keywords, lookback_days }),
+  });
+  closeModal();
+  await loadSearches();
 }
 
 async function createSearch() {
@@ -751,8 +1005,39 @@ async function createSearch() {
   try {
     const res = await api('/api/searches', { method:'POST', body: JSON.stringify({prompt, lookback_days}) });
     document.getElementById('prompt').value = '';
-    fb.innerHTML = `✅ Ricerca <b>${res.title}</b> avviata! 📊 Prezzo medio di mercato stimato: <b>${res.estimated_market_avg}€</b> (budget ricerca impostato:${res.price_min}€ - ${res.price_max}€).`; fb.classList.remove('hidden'); await loadSearches(); } catch (e) { alert('Errore: ' + e.message); } finally { btn.disabled = false; btn.textContent = 'Avvia Monitoraggio'; } }  async function toggleSearch(id) { await api(`/api/searches/${id}/toggle`, {method:'POST'}); loadSearches(); }
-async function deleteSearch(id) { await api(`/api/searches/${id}`, {method:'DELETE'}); loadSearches(); loadDeals(); }  function updateStats(deals) { const topCount = deals.filter(d => d.match_score >= 8 && d.status !== 'sold').length; const boughtCount = deals.filter(d => d.status === 'bought').length; const totalProfit = deals.reduce((acc, d) => { if (d.status === 'sold' && d.sold_price != null && d.buy_price != null) { return acc + (d.sold_price - d.buy_price); } return acc; }, 0); document.getElementById('stat-top').textContent = topCount; document.getElementById('stat-bought').textContent = boughtCount; const pEl = document.getElementById('stat-profit'); pEl.textContent = `${totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}€`; pEl.style.color = totalProfit >= 0 ? 'var(--green)' : 'var(--red)'; }  async function loadDeals() { const sid = document.getElementById('filter-search').value; allDeals = await api(`/api/deals?sort_by=score${sid ? '&search_id='+sid : ''}`);
+    fb.innerHTML = `✅ Ricerca <b>${res.title}</b> avviata! 📊 Prezzo medio di mercato stimato: <b>${res.estimated_market_avg}€</b> (budget ricerca impostato: ${res.price_min}€ - ${res.price_max}€).`;
+    fb.classList.remove('hidden');
+    await loadSearches();
+  } catch (e) {
+    alert('Errore: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Avvia Monitoraggio';
+  }
+}
+
+async function toggleSearch(id) { await api(`/api/searches/${id}/toggle`, {method:'POST'}); loadSearches(); }
+async function deleteSearch(id) { await api(`/api/searches/${id}`, {method:'DELETE'}); loadSearches(); loadDeals(); }
+
+function updateStats(deals) {
+  const topCount = deals.filter(d => d.match_score >= 8 && d.status !== 'sold').length;
+  const boughtCount = deals.filter(d => d.status === 'bought').length;
+  const totalProfit = deals.reduce((acc, d) => {
+    if (d.status === 'sold' && d.sold_price != null && d.buy_price != null) {
+      return acc + (d.sold_price - d.buy_price);
+    }
+    return acc;
+  }, 0);
+  document.getElementById('stat-top').textContent = topCount;
+  document.getElementById('stat-bought').textContent = boughtCount;
+  const pEl = document.getElementById('stat-profit');
+  pEl.textContent = `${totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}€`;
+  pEl.style.color = totalProfit >= 0 ? 'var(--green)' : 'var(--red)';
+}
+
+async function loadDeals() {
+  const sid = document.getElementById('filter-search').value;
+  allDeals = await api(`/api/deals?sort_by=score${sid ? '&search_id='+sid : ''}`);
   updateStats(allDeals);
   const board = document.getElementById('tier-board');
 
@@ -794,11 +1079,11 @@ function openModal(dealId) {
     ${d.photos[0] ? `<img class="modal-img" src="${d.photos[0]}">` : ''}
     <div class="row" style="margin-bottom:8px;">
       <span class="badge badge-green">Score ${d.match_score}/10</span>
-      <span style="font-size:0.8rem;color:var(--muted);">${d.search_title} ·${d.created_at || ''}</span>
+      <span style="font-size:0.8rem;color:var(--muted);">${d.search_title} · ${d.created_at || ''}</span>
     </div>
     <h3 style="margin-bottom:10px; line-height:1.3;">${d.title}</h3>
     <div class="row" style="margin-bottom:12px;">
-      <span class="pill">💶 Richiesti: <b>${d.price}€</b>${d.previous_price ? `<s style="color:var(--muted);font-size:0.78rem;">${d.previous_price}€</s>` : ''}</span>
+      <span class="pill">💶 Richiesti: <b>${d.price}€</b> ${d.previous_price ? `<s style="color:var(--muted);font-size:0.78rem;">${d.previous_price}€</s>` : ''}</span>
       <span class="pill">🎯 Offri: <b>${d.recommended_offer}€</b></span>
       <span class="pill" style="color:var(--green);">📈 Netto st.: <b>+${d.net_margin}€</b></span>
     </div>
@@ -847,7 +1132,20 @@ async function saveTrack(dealId) {
   const status = document.getElementById('trk-status').value;
   const buyVal = document.getElementById('trk-buy').value;
   const soldVal = document.getElementById('trk-sold').value;
-  await api(`/api/deals/${dealId}/track`, { method: 'POST', body: JSON.stringify({ status, buy_price: buyVal !== '' ? parseFloat(buyVal) : null, sold_price: soldVal !== '' ? parseFloat(soldVal) : null, }), }); closeModal(); await loadDeals(); }  async function removeDeal(dealId) { await api(`/api/deals/${dealId}`, { method: 'DELETE' });
+  await api(`/api/deals/${dealId}/track`, {
+    method: 'POST',
+    body: JSON.stringify({
+      status,
+      buy_price: buyVal !== '' ? parseFloat(buyVal) : null,
+      sold_price: soldVal !== '' ? parseFloat(soldVal) : null,
+    }),
+  });
+  closeModal();
+  await loadDeals();
+}
+
+async function removeDeal(dealId) {
+  await api(`/api/deals/${dealId}`, { method: 'DELETE' });
   closeModal();
   await loadDeals();
 }
