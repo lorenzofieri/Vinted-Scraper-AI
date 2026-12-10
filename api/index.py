@@ -3,7 +3,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import statistics
 import time
 from datetime import datetime
 from typing import List, Optional
@@ -158,6 +160,7 @@ class PriceCheckResult(BaseModel):
     suggested_queries: List[str]
     suggested_excludes: List[str]
     market_notes: str
+    sample_count: int = 0
 
 
 class AuthRequest(BaseModel):
@@ -218,9 +221,8 @@ def get_current_user(request: Request) -> dict:
     }
 
 
-def _call_gemini_json(prompt: str, schema_cls, use_search: bool = False):
+def _call_gemini_json(prompt: str, schema_cls):
     last_err = None
-    tools_cfg = [types.Tool(google_search=types.GoogleSearch())] if use_search else None
     for attempt in range(2):
         for model_name in MODELS_PRIORITY:
             try:
@@ -231,7 +233,6 @@ def _call_gemini_json(prompt: str, schema_cls, use_search: bool = False):
                         response_mime_type="application/json",
                         response_schema=schema_cls,
                         temperature=0.2,
-                        tools=tools_cfg,
                     ),
                 )
                 return schema_cls.model_validate_json(response.text)
@@ -245,6 +246,24 @@ def _call_gemini_json(prompt: str, schema_cls, use_search: bool = False):
     raise last_err
 
 
+def _fetch_vinted_live_prices(query: str) -> List[float]:
+    url = "https://www.vinted.it/catalog"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8",
+    }
+    try:
+        resp = requests.get(url, params={"search_text": query, "order": "relevance"}, headers=headers, timeout=8)
+        if resp.status_code == 200:
+            raw_prices = re.findall(r'"amount"\s*:\s*"(\d+(?:\.\d+)?)"', resp.text)
+            prices = [float(p) for p in raw_prices if 5.0 <= float(p) <= 2000.0]
+            return prices[:60]
+    except Exception:
+        pass
+    return []
+
+
 def build_search_config(user_prompt: str) -> SearchConfig:
     prompt = f"""
     Trasforma questa richiesta utente di ricerca usato su Vinted in una configurazione operativa strutturata.
@@ -252,34 +271,56 @@ def build_search_config(user_prompt: str) -> SearchConfig:
 - 'search_queries': max 2 query generiche e semplici (es. 'ram ddr4 32gb').
 - 'exclude_keywords': varianti sbagliate o fuori target da escludere nel titolo (es. 'sodimm', 'so-dimm', 'portatile', 'laptop', 'pc', 'solo scatola', 'rotta').
 - 'price_min': se non indicato imposta un minimo ragionevole (es. 15).
-- 'price_max': se non indicato imposta un tetto coerente per fare margine (circa il 60-70% del valore usato).
+- 'price_max': se non indicato imposta un tetto coerente per fare margine (circa il 65-75% del valore usato).
 - 'estimated_market_avg': stima realistica del prezzo medio di rivendita sull'usato in Italia (Vinted/Subito/eBay) per questo esatto bene funzionante.
     Richiesta utente: "{user_prompt}"
     """
-    return _call_gemini_json(prompt, SearchConfig, use_search=False)
+    return _call_gemini_json(prompt, SearchConfig)
 
 
 def estimate_market_price(product_query: str) -> PriceCheckResult:
-    prompt = f"""
-    Analizza il mercato attuale dell'usato in Italia ed Europa (Vinted, Subito.it, eBay venduti) per questo prodotto:
-    "{product_query}"
+    live_prices = _fetch_vinted_live_prices(product_query)
+    sample_count = 0
+    if len(live_prices) >= 6:
+        live_prices.sort()
+        trim = max(1, len(live_prices) // 10)
+        clean = live_prices[trim:-trim] if len(live_prices) > 10 else live_prices
+        sample_count = len(clean)
+        p_min = round(clean[0], 0)
+        p_avg = round(statistics.median(clean), 0)
+        p_max = round(clean[-1], 0)
+        buy_min = round(max(10.0, p_avg * 0.35), 0)
+        buy_max = round(p_avg * 0.72, 0)
+        net_profit = round(max(5.0, p_avg - (buy_max * 0.90)), 0)
+        stats_context = (
+            f"DATI REALI ESTRATTI ORA DA {sample_count} ANNUNCI ATTIVI SU VINTED: "
+            f"Minimo={p_min}€, Mediana reale={p_avg}€, Massimo={p_max}€. "
+            f"DEVI usare ESATTAMENTE questi valori numerici: "
+            f"used_price_min={p_min}, used_price_avg={p_avg}, used_price_max={p_max}, "
+            f"recommended_buy_min={buy_min}, recommended_buy_max={buy_max}, expected_net_profit={net_profit}."
+        )
+    else:
+        stats_context = (
+            "Non è stato possibile leggere abbastanza annunci diretti da Vinted in questo momento: "
+            "calcola una stima realistica aggiornata al 2026 sul mercato usato italiano (Vinted/Subito/eBay) "
+            "impostando recommended_buy_min = 35% del prezzo medio e recommended_buy_max = 72% del prezzo medio."
+        )
 
-    Fornisci una valutazione realistica e aggiornata per un reseller che compra su Vinted e rivende:
-    - 'product_name': nome pulito e preciso del prodotto analizzato.
-    - 'used_price_min': prezzo minimo realistico dell'usato funzionante (non rotto).
-    - 'used_price_avg': prezzo medio reale a cui si chiudono le vendite sull'usato.
-    - 'used_price_max': prezzo massimo per esemplari pari al nuovo / con scatola.
-    - 'recommended_buy_min': prezzo minimo da impostare nel filtro di ricerca Vinted (per tagliare fuori annunci civetta, scatole vuote o componenti inferiori).
-    - 'recommended_buy_max': prezzo massimo di acquisto consigliato su Vinted per fare un buon margine di rivendita (circa 55-65% del prezzo medio usato).
-    - 'expected_net_profit': guadagno netto stimato rivendendo al prezzo medio.
-    - 'suggested_queries': 2 query semplici e brevi da usare su Vinted (es. ["ram ddr4 32gb", "ddr4 32gb"]).
-    - 'suggested_excludes': parole chiave da escludere per evitare falsi positivi (es. ["rotta", "solo scatola", "sodimm"]).
-    - 'market_notes': 2-3 righe pratiche su liquidità, velocità di rivendita e a cosa fare attenzione nelle foto.
+    prompt = f"""
+    Sei un analista del mercato usato per reseller su Vinted Italia.
+    Prodotto cercato: "{product_query}"
+    {stats_context}
+
+    Compila i campi JSON:
+    - 'product_name': nome preciso e pulito del prodotto.
+    - 'used_price_min', 'used_price_avg', 'used_price_max', 'recommended_buy_min', 'recommended_buy_max', 'expected_net_profit': coerenti con i dati sopra.
+    - 'suggested_queries': 2 query brevi e semplici da usare su Vinted (es. ["ram ddr4 32gb", "ddr4 32gb"]).
+    - 'suggested_excludes': parole da escludere per evitare rotti, scatole vuote o varianti inferiori (es. ["rotta", "solo scatola", "sodimm"]).
+    - 'market_notes': 2 righe pratiche su liquidità, velocità di rivendita e controlli da fare nelle foto.
     """
-    try:
-        return _call_gemini_json(prompt, PriceCheckResult, use_search=True)
-    except Exception:
-        return _call_gemini_json(prompt, PriceCheckResult, use_search=False)
+    res = _call_gemini_json(prompt, PriceCheckResult)
+    res.sample_count = sample_count
+    return res
 
 
 app = FastAPI(title="Vinted AI Scout")
@@ -581,12 +622,10 @@ HTML_PAGE = """<!DOCTYPE html>
   .hidden { display:none !important; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 
-  /* Tabs */
   .nav-tabs { display:flex; gap:8px; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:10px; }
   .nav-tab { background:#131a2a; color:var(--muted); border:1px solid var(--border); padding:9px 16px; border-radius:10px; font-weight:700; }
   .nav-tab.active { background:var(--accent); color:#fff; border-color:var(--accent-hover); }
 
-  /* Price Checker Grid */
   .pc-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; margin:14px 0; }
   .pc-box { background:#0b0f19; border:1px solid var(--border); border-radius:10px; padding:12px; }
   .pc-box small { color:var(--muted); font-size:0.73rem; display:block; margin-bottom:4px; }
@@ -662,7 +701,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <div class="container">
-    <!-- NAV TABS -->
     <div class="nav-tabs">
       <button id="tab-btn-scout" class="nav-tab active" onclick="switchTab('scout')">🏆 Scout & Tier List</button>
       <button id="tab-btn-price" class="nav-tab" onclick="switchTab('price')">📊 Price Checker (Valuta Mercato)</button>
@@ -740,16 +778,19 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="panel">
         <div class="panel-header">
           <strong>📊 Price Checker & Calcolatore Margini</strong>
-          <span style="font-size:0.8rem; color:var(--muted);">Controlla il valore reale prima di impostare una ricerca</span>
+          <span style="font-size:0.8rem; color:var(--muted);">Legge i prezzi reali su Vinted prima di impostare una ricerca</span>
         </div>
         <div class="row" style="align-items:stretch;">
-          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. RAM DDR4 32GB Corsair Vengeance 3200MHz, Nintendo Switch OLED, Logitech G Pro X Superlight...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
+          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. RAM DDR4 32GB, Nintendo Switch OLED, Logitech G Pro X Superlight...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
           <button id="pc-btn" onclick="runPriceCheck()">🔍 Valuta Prezzi</button>
         </div>
 
         <div id="pc-result" class="hidden" style="margin-top:18px; border-top:1px solid var(--border); padding-top:16px;">
           <div class="panel-header">
-            <h3 id="pc-title" style="color:var(--accent-hover);"></h3>
+            <div class="row">
+              <h3 id="pc-title" style="color:var(--accent-hover);"></h3>
+              <span class="badge badge-blue" id="pc-source-badge"></span>
+            </div>
             <span class="badge badge-green" id="pc-profit-badge"></span>
           </div>
 
@@ -759,7 +800,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <strong id="pc-min"></strong>
             </div>
             <div class="pc-box" style="border-color:var(--accent-hover);">
-              <small>📊 Prezzo Medio Usato</small>
+              <small>📊 Mediana Reale Vinted</small>
               <strong id="pc-avg" style="color:#38bdf8;"></strong>
             </div>
             <div class="pc-box">
@@ -883,11 +924,14 @@ async function runPriceCheck() {
   const box = document.getElementById('pc-result');
   if (!query) return;
   btn.disabled = true;
-  btn.textContent = 'Analisi mercato...';
+  btn.textContent = 'Lettura prezzi Vinted...';
   try {
     const data = await api('/api/price-check', { method:'POST', body: JSON.stringify({query}) });
     lastPriceCheck = data;
     document.getElementById('pc-title').textContent = data.product_name;
+    document.getElementById('pc-source-badge').textContent = data.sample_count > 0
+      ? `📡 Basato su ${data.sample_count} annunci Vinted live`
+      : '🤖 Stima AI';
     document.getElementById('pc-profit-badge').textContent = `Margine stimato: +${data.expected_net_profit}€`;
     document.getElementById('pc-min').textContent = `${data.used_price_min}€`;
     document.getElementById('pc-avg').textContent = `${data.used_price_avg}€`;
