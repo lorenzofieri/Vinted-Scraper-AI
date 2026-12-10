@@ -92,6 +92,8 @@ def init_db():
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS previous_price REAL DEFAULT NULL")
+        c.execute("ALTER TABLE searches ADD COLUMN IF NOT EXISTS empty_runs INTEGER DEFAULT 0")
+        c.execute("ALTER TABLE searches ADD COLUMN IF NOT EXISTS ai_suggestion_json TEXT DEFAULT NULL")
 
 
 _db_ready = False
@@ -501,7 +503,11 @@ async def api_delete_deal(deal_id: int, request: Request):
 async def api_searches(request: Request):
     user = get_current_user(request)
     with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT id, raw_prompt, config_json, lookback_days, active FROM searches WHERE user_id = %s ORDER BY id DESC", (user["id"],))
+        c.execute("""
+            SELECT id, raw_prompt, config_json, lookback_days, active,
+                   COALESCE(empty_runs, 0), ai_suggestion_json
+            FROM searches WHERE user_id = %s ORDER BY id DESC
+        """, (user["id"],))
         rows = c.fetchall()
     result = []
     for r in rows:
@@ -517,6 +523,8 @@ async def api_searches(request: Request):
             "estimated_market_avg": cfg.get("estimated_market_avg"),
             "lookback_days": r[3],
             "active": bool(r[4]),
+            "empty_runs": r[5],
+            "suggestion": json.loads(r[6]) if r[6] else None,
         })
     return result
 
@@ -532,7 +540,7 @@ async def api_create_search(req: NewSearchRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"Errore Gemini: {str(e)}")
     with get_db() as conn, conn.cursor() as c:
         c.execute(
-            "INSERT INTO searches (user_id, raw_prompt, config_json, lookback_days, initial_scan_done, active) VALUES (%s, %s, %s, %s, 0, 1) RETURNING id",
+            "INSERT INTO searches (user_id, raw_prompt, config_json, lookback_days, initial_scan_done, active, empty_runs) VALUES (%s, %s, %s, %s, 0, 1, 0) RETURNING id",
             (user["id"], req.prompt, config.model_dump_json(), req.lookback_days),
         )
         sid = c.fetchone()[0]
@@ -560,9 +568,38 @@ async def api_update_search(search_id: int, req: UpdateSearchRequest, request: R
         cfg["price_min"] = req.price_min
         cfg["price_max"] = req.price_max
         c.execute(
-            "UPDATE searches SET config_json = %s, lookback_days = %s WHERE id = %s AND user_id = %s",
+            "UPDATE searches SET config_json = %s, lookback_days = %s, empty_runs = 0, ai_suggestion_json = NULL, initial_scan_done = 0 WHERE id = %s AND user_id = %s",
             (json.dumps(cfg, ensure_ascii=False), req.lookback_days, search_id, user["id"]),
         )
+    return {"ok": True}
+
+
+@app.post("/api/searches/{search_id}/apply-suggestion")
+async def api_apply_suggestion(search_id: int, request: Request):
+    user = get_current_user(request)
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT config_json, ai_suggestion_json FROM searches WHERE id = %s AND user_id = %s", (search_id, user["id"]))
+        row = c.fetchone()
+        if not row or not row[1]:
+            raise HTTPException(status_code=404, detail="Suggerimento non trovato")
+        cfg = json.loads(row[0])
+        sugg = json.loads(row[1])
+        cfg["search_queries"] = sugg.get("suggested_queries", cfg.get("search_queries", []))
+        cfg["price_min"] = sugg.get("suggested_price_min", cfg.get("price_min", 0))
+        cfg["price_max"] = sugg.get("suggested_price_max", cfg.get("price_max", 100))
+        cfg["exclude_keywords"] = sugg.get("suggested_excludes", cfg.get("exclude_keywords", []))
+        c.execute(
+            "UPDATE searches SET config_json = %s, empty_runs = 0, ai_suggestion_json = NULL, initial_scan_done = 0 WHERE id = %s AND user_id = %s",
+            (json.dumps(cfg, ensure_ascii=False), search_id, user["id"]),
+        )
+    return {"ok": True}
+
+
+@app.post("/api/searches/{search_id}/dismiss-suggestion")
+async def api_dismiss_suggestion(search_id: int, request: Request):
+    user = get_current_user(request)
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("UPDATE searches SET ai_suggestion_json = NULL, empty_runs = 0 WHERE id = %s AND user_id = %s", (search_id, user["id"]))
     return {"ok": True}
 
 
@@ -612,13 +649,16 @@ HTML_PAGE = """<!DOCTYPE html>
   button:disabled { opacity:0.6; cursor:not-allowed; }
   button.secondary { background:#1e293b; color:var(--text); }
   button.danger { background:rgba(239,68,68,.15); color:var(--red); border:1px solid rgba(239,68,68,.3); }
+  button.gold-btn { background:rgba(245,158,11,.2); color:#fbbf24; border:1px solid rgba(245,158,11,.45); }
   .panel { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px 18px; margin-bottom:16px; }
   .panel-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:10px; }
   .badge { padding:3px 9px; border-radius:999px; font-size:0.76rem; font-weight:700; }
   .badge-green { background:rgba(16,185,129,.15); color:var(--green); }
   .badge-gold { background:rgba(245,158,11,.15); color:var(--gold); }
   .badge-blue { background:rgba(14,165,233,.15); color:#38bdf8; }
-  .search-item { display:flex; justify-content:space-between; align-items:center; padding:11px 12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; gap:10px; flex-wrap:wrap; }
+  .search-item { padding:12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; }
+  .search-top { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+  .sugg-box { margin-top:10px; padding:11px 12px; border-radius:9px; background:rgba(245,158,11,.08); border:1px solid rgba(245,158,11,.35); font-size:0.83rem; }
   .hidden { display:none !important; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 
@@ -781,7 +821,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <span style="font-size:0.8rem; color:var(--muted);">Legge i prezzi reali su Vinted prima di impostare una ricerca</span>
         </div>
         <div class="row" style="align-items:stretch;">
-          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. RAM DDR4 32GB, Nintendo Switch OLED, Logitech G Pro X Superlight...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
+          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. RAM DDR4 32GB, Nintendo Switch Lite, Logitech G Pro X Superlight...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
           <button id="pc-btn" onclick="runPriceCheck()">🔍 Valuta Prezzi</button>
         </div>
 
@@ -827,7 +867,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- DETAIL / EDIT MODAL -->
 <div id="deal-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
   <div class="modal-card" id="modal-content"></div>
 </div>
@@ -886,7 +925,7 @@ async function init() {
     renderTelegram(me);
     await loadSearches();
     await loadDeals();
-    setInterval(loadDeals, 30000);
+    setInterval(() => { loadDeals(); loadSearches(); }, 30000);
   } catch {
     document.getElementById('auth-view').classList.remove('hidden');
     document.getElementById('app-view').classList.add('hidden');
@@ -974,25 +1013,58 @@ async function loadSearches() {
     const avgBadge = s.estimated_market_avg
       ? `<span class="badge badge-blue">📊 Media mercato: ${s.estimated_market_avg}€</span>`
       : '';
+
+    let suggHtml = '';
+    if (s.suggestion) {
+      const sg = s.suggestion;
+      suggHtml = `
+        <div class="sugg-box">
+          <div style="color:#fbbf24; font-weight:700; margin-bottom:4px;">💡 Suggerimento AI (nessun risultato recente)</div>
+          <div style="color:#e2e8f0; margin-bottom:6px;">${sg.reason}</div>
+          <div style="color:var(--muted); font-size:0.79rem; margin-bottom:8px;">
+            <b>Nuove query:</b> ${(sg.suggested_queries||[]).join(', ')} ·
+            <b>Budget:</b> ${sg.suggested_price_min}€ - ${sg.suggested_price_max}€ ·
+            <b>Escludi:</b> ${(sg.suggested_excludes||[]).join(', ') || 'nessuna'}
+          </div>
+          <div class="row">
+            <button class="gold-btn" style="padding:6px 11px; font-size:0.8rem;" onclick="applySuggestion(${s.id})">✨ Applica Subito</button>
+            <button class="secondary" style="padding:6px 11px; font-size:0.8rem;" onclick="dismissSuggestion(${s.id})">Ignora</button>
+          </div>
+        </div>`;
+    }
+
     box.innerHTML += `
       <div class="search-item">
-        <div>
+        <div class="search-top">
+          <div>
+            <div class="row">
+              <strong>${s.title}</strong>
+              <span class="badge ${s.active?'badge-green':'badge-gold'}">${s.active?'Attiva':'In pausa'}</span>
+              ${avgBadge}
+            </div>
+            <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;">
+              Budget: <b>${s.price_min}€ - ${s.price_max}€</b> · Query: ${(s.search_queries||[]).join(', ')}
+            </div>
+          </div>
           <div class="row">
-            <strong>${s.title}</strong>
-            <span class="badge ${s.active?'badge-green':'badge-gold'}">${s.active?'Attiva':'In pausa'}</span>
-            ${avgBadge}
-          </div>
-          <div style="font-size:0.8rem;color:var(--muted);margin-top:4px;">
-            Budget: <b>${s.price_min}€ - ${s.price_max}€</b> · Query: ${(s.search_queries||[]).join(', ')}
+            <button class="secondary" onclick="openEditSearch(${s.id})">✏️ Modifica</button>
+            <button class="secondary" onclick="toggleSearch(${s.id})">${s.active?'Pausa':'Riprendi'}</button>
+            <button class="danger" onclick="deleteSearch(${s.id})">Elimina</button>
           </div>
         </div>
-        <div class="row">
-          <button class="secondary" onclick="openEditSearch(${s.id})">✏️ Modifica</button>
-          <button class="secondary" onclick="toggleSearch(${s.id})">${s.active?'Pausa':'Riprendi'}</button>
-          <button class="danger" onclick="deleteSearch(${s.id})">Elimina</button>
-        </div>
+        ${suggHtml}
       </div>`;
   });
+}
+
+async function applySuggestion(id) {
+  await api(`/api/searches/${id}/apply-suggestion`, { method: 'POST' });
+  await loadSearches();
+}
+
+async function dismissSuggestion(id) {
+  await api(`/api/searches/${id}/dismiss-suggestion`, { method: 'POST' });
+  await loadSearches();
 }
 
 function openEditSearch(id) {
