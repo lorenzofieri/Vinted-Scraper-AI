@@ -129,8 +129,12 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
         stats_text = "Basati sui prezzi reali dell'usato in Italia."
 
     prompt = f"""
-    Sei un esperto di flipping sull'usato (Vinted Italia). Analizza questo annuncio.
-    Assegna match_score da 1 a 10 (10 = affare imperdibile Tier S, 8-9 = ottimo affare Tier A, 6-7 = discreto, <=5 = margine basso o difetti).
+    Sei un esperto di flipping sull'usato (Vinted Italia). Analizza questo annuncio con regole realistiche di trattativa:
+    1. LIMITE PIATTAFORMA VINTED: su Vinted non è possibile offrire meno del 60% del prezzo richiesto. Quindi 'recommended_offer' DEVE essere sempre almeno il 65-70% di {item['price']}€ (sconto massimo 30-35%, mai offerte al -50% o -60%).
+    2. FILTRO FUORI MERCATO: se il prezzo richiesto ({item['price']}€) è superiore al valore reale di rivendita sull'usato, oppure se offrendo il 65-70% di {item['price']}€ il margine netto ('net_margin_eur') risulta inferiore a 12€, imposta 'is_valid_match': false e 'match_score': 1 (non ha senso trattare su prezzi gonfiati).
+    3. SCALA VOTI (solo se is_valid_match=true): 10 = affare imperdibile Tier S (margine >35€ già al prezzo richiesto o con -15%), 8-9 = ottimo affare Tier A, 6-7 = buono con trattativa, <=5 = margine basso.
+    4. MESSAGGIO TRATTATIVA: scrivi un messaggio breve, educato e amichevole in italiano (senza mai dire "il tuo prezzo è fuori mercato" o fare polemica), proponendo 'recommended_offer' con acquisto immediato.
+
     OBIETTIVO: {config.title}
     CHECKLIST: {json.dumps(config.vision_checklist, ensure_ascii=False)}
     DATI MERCATO: {stats_text}
@@ -153,7 +157,17 @@ async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: d
             return DealReport.model_validate_json(resp.text)
 
         try:
-            return await asyncio.wait_for(asyncio.to_thread(_call), timeout=16)
+            report = await asyncio.wait_for(asyncio.to_thread(_call), timeout=16)
+            # Guardia di sicurezza sul limite minimo di offerta Vinted (65% del prezzo richiesto)
+            if item["price"] > 0:
+                min_allowed_offer = round(item["price"] * 0.65, 2)
+                if report.recommended_offer < min_allowed_offer:
+                    report.recommended_offer = min_allowed_offer
+                    report.net_margin_eur = round(report.estimated_resale_price - min_allowed_offer, 2)
+                    if report.net_margin_eur < 12:
+                        report.is_valid_match = False
+                        report.match_score = 1
+            return report
         except Exception as e:
             err_str = str(e)
             if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404", "NOT_FOUND")) or "Timeout" in type(e).__name__:
