@@ -7,7 +7,6 @@ import re
 import secrets
 import statistics
 import time
-from collections import defaultdict
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -186,13 +185,14 @@ class PriceCheckResult(BaseModel):
     expected_net_profit: float
     sample_count: int = 0
     data_source_label: str = ""
-    demand_ratio_pct: int = 0
-    avg_favourites: float = 0.0
-    chart_labels: List[str] = []
-    chart_median_prices: List[Optional[float]] = []
-    chart_min_prices: List[Optional[float]] = []
-    chart_supply_counts: List[int] = []
-    chart_demand_counts: List[int] = []
+    bargain_share_pct: int = 0
+    hist_labels: List[str] = []
+    hist_counts: List[int] = []
+    hist_is_bargain: List[bool] = []
+    trend_labels: List[str] = []
+    trend_median: List[float] = []
+    trend_min: List[float] = []
+    trend_is_historical: bool = False
     verdict_badge: str = ""
     future_price_trend: str = ""
     liquidity_analysis: str = ""
@@ -286,117 +286,39 @@ def _call_gemini_json(prompt: str, schema_cls):
     raise last_err
 
 
-def _extract_vinted_items_deep(query: str) -> List[dict]:
-    """Estrae annunci reali da Vinted (via API interna con cookie di sessione + fallback HTML unescaped)."""
+def _extract_vinted_prices(query: str) -> List[float]:
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8",
     })
-    items_by_id = {}
-    now_ts = int(time.time())
-
-    # 1. Prova prima via API catalogo ufficiale di Vinted (acquisendo il cookie di sessione)
-    try:
-        session.get("https://www.vinted.it/", timeout=6)
-        api_headers = {"Accept": "application/json, text/plain, */*", "Referer": "https://www.vinted.it/catalog"}
-        for order in ("newest_first", "relevance"):
-            r = session.get(
-                "https://www.vinted.it/api/v2/catalog/items",
-                params={"search_text": query, "order": order, "per_page": 60, "page": 1},
-                headers=api_headers,
-                timeout=7,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                for it in data.get("items", []):
-                    iid = str(it.get("id", ""))
-                    p_obj = it.get("price") or {}
-                    raw_p = p_obj.get("amount") if isinstance(p_obj, dict) else it.get("price_numeric")
-                    if not iid or raw_p is None:
-                        continue
-                    price = float(raw_p)
-                    if price < 5.0 or price > 2500.0:
-                        continue
-                    photo = it.get("photo") or {}
-                    hi_res = photo.get("high_resolution") or {}
-                    created_ts = int(hi_res.get("timestamp") or now_ts)
-                    favs = int(it.get("favourite_count") or 0)
-                    closed = bool(it.get("is_closed") or it.get("is_reserved"))
-                    items_by_id[iid] = {
-                        "id": iid,
-                        "price": price,
-                        "created_ts": created_ts,
-                        "favs": favs,
-                        "high_demand": closed or favs >= 4,
-                    }
-    except Exception:
-        pass
-
-    if len(items_by_id) >= 6:
-        return list(items_by_id.values())
-
-    # 2. Fallback: parsing HTML catalogo con unescape delle stringhe Next.js (\" -> ")
-    for order in ("newest_first", "relevance"):
+    prices = []
+    for order in ("relevance", "newest_first"):
         try:
             resp = session.get("https://www.vinted.it/catalog", params={"search_text": query, "order": order}, timeout=8)
             if resp.status_code != 200:
                 continue
             unescaped = resp.text.replace('\\"', '"')
-            for m in re.finditer(r'"amount"\s*:\s*"(\d+(?:\.\d+)?)"', unescaped):
-                price = float(m.group(1))
-                if price < 5.0 or price > 2500.0:
-                    continue
-                start = max(0, m.start() - 700)
-                end = min(len(unescaped), m.end() + 900)
-                ctx = unescaped[start:end]
-
-                id_m = re.search(r'"id"\s*:\s*(\d{7,12})', ctx)
-                iid = id_m.group(1) if id_m else f"p_{m.start()}_{int(price)}"
-
-                ts_m = re.search(r'"timestamp"\s*:\s*(\d{9,11})', ctx)
-                created_ts = int(ts_m.group(1)) if ts_m else now_ts
-
-                fav_m = re.search(r'"favourite_count"\s*:\s*(\d+)', ctx)
-                favs = int(fav_m.group(1)) if fav_m else 0
-
-                closed = bool(re.search(r'"is_closed"\s*:\s*true|"is_reserved"\s*:\s*true', ctx))
-                items_by_id[iid] = {
-                    "id": iid,
-                    "price": price,
-                    "created_ts": created_ts,
-                    "favs": favs,
-                    "high_demand": closed or favs >= 4,
-                }
+            found = [float(p) for p in re.findall(r'"amount"\s*:\s*"(\d+(?:\.\d+)?)"', unescaped) if 5.0 <= float(p) <= 2500.0]
+            prices.extend(found)
         except Exception:
             continue
+    return prices[:140]
 
-    return list(items_by_id.values())
 
-
-def _load_db_fallback_items(query: str) -> List[dict]:
-    """Se Vinted blocca temporaneamente l'IP serverless, legge i prezzi reali raccolti dal cron su Supabase."""
+def _load_db_fallback_prices(query: str) -> List[float]:
     words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]{3,}", query)]
     if not words:
         return []
-    now_ts = int(time.time())
     try:
         with get_db() as conn, conn.cursor() as c:
             c.execute("SELECT id, config_json FROM searches")
-            matched_ids = []
-            for sid, cfg_txt in c.fetchall():
-                low = cfg_txt.lower()
-                if all(w in low for w in words[:2]):
-                    matched_ids.append(sid)
+            matched_ids = [sid for sid, cfg in c.fetchall() if all(w in cfg.lower() for w in words[:2])]
             if not matched_ids:
                 return []
             c.execute("SELECT price FROM seen_items WHERE search_id = ANY(%s) AND price >= 5", (matched_ids,))
-            rows = c.fetchall()
-            return [
-                {"id": f"db_{i}", "price": float(r[0]), "created_ts": now_ts - (i % 15) * 86400, "favs": 3, "high_demand": False}
-                for i, r in enumerate(rows[:80])
-            ]
+            return [float(r[0]) for r in c.fetchall()[:120]]
     except Exception:
         return []
 
@@ -418,51 +340,64 @@ def build_search_config(user_prompt: str) -> SearchConfig:
 def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResult:
     ensure_db()
     days = max(7, min(90, int(days)))
-    items = _extract_vinted_items_deep(product_query)
+    raw_prices = _extract_vinted_prices(product_query)
     data_source_label = "Vinted Live"
 
-    if len(items) < 4:
-        db_items = _load_db_fallback_items(product_query)
-        if len(db_items) >= 4:
-            items = db_items
+    if len(raw_prices) < 6:
+        db_prices = _load_db_fallback_prices(product_query)
+        if len(db_prices) >= 6:
+            raw_prices = db_prices
             data_source_label = "Storico Bot Supabase"
 
-    now_ts = int(time.time())
-    cutoff_ts = now_ts - (days * 86400)
-    in_window = [it for it in items if it["created_ts"] >= cutoff_ts]
-    active_items = in_window if len(in_window) >= 6 else items
-
-    if len(active_items) >= 4:
-        prices = sorted(it["price"] for it in active_items)
-        trim = max(1, len(prices) // 10) if len(prices) >= 10 else 0
-        clean_prices = prices[trim:-trim] if trim > 0 else prices
-        sample_count = len(clean_prices)
-        p_min = round(clean_prices[0], 0)
-        p_avg = round(statistics.median(clean_prices), 0)
-        p_max = round(clean_prices[-1], 0)
-        buy_min = round(max(8.0, p_avg * 0.35), 0)
-        buy_max = round(p_avg * 0.70, 0)
-        net_profit = round(max(5.0, p_avg - (buy_max * 0.90)), 0)
-        demand_items = [it for it in active_items if it["high_demand"]]
-        demand_ratio_pct = round((len(demand_items) / len(active_items)) * 100)
-        avg_favs = round(sum(it["favs"] for it in active_items) / len(active_items), 1)
-    else:
+    if len(raw_prices) < 4:
         raise HTTPException(
             status_code=404,
-            detail="Vinted sta limitando le richieste da Vercel in questo istante. Riprova tra qualche secondo oppure usa una parola chiave di 2 parole (es. 'Switch Lite').",
+            detail="Vinted non ha restituito abbastanza annunci per questa query. Usa 2 parole semplici (es. 'Switch Lite').",
         )
 
-    bucket_days = 1 if days <= 14 else (3 if days <= 30 else 7)
-    num_buckets = max(4, days // bucket_days)
-    buckets = defaultdict(list)
+    raw_prices.sort()
+    trim = max(1, len(raw_prices) // 10) if len(raw_prices) >= 10 else 0
+    clean_prices = raw_prices[trim:-trim] if trim > 0 else raw_prices
+    sample_count = len(clean_prices)
 
-    for it in active_items:
-        age_days = max(0, (now_ts - it["created_ts"]) // 86400)
-        b_idx = min(num_buckets - 1, age_days // bucket_days)
-        buckets[b_idx].append(it)
+    p_min = round(clean_prices[0], 0)
+    p25 = round(clean_prices[len(clean_prices) // 4], 0)
+    p_avg = round(statistics.median(clean_prices), 0)
+    p75 = round(clean_prices[(len(clean_prices) * 3) // 4], 0)
+    p_max = round(clean_prices[-1], 0)
 
+    buy_min = round(max(8.0, p_avg * 0.35), 0)
+    buy_max = round(p_avg * 0.70, 0)
+    net_profit = round(max(5.0, p_avg - (buy_max * 0.90)), 0)
+
+    bargain_count = sum(1 for p in clean_prices if p <= buy_max)
+    bargain_share_pct = round((bargain_count / sample_count) * 100)
+
+    # 1. Istogramma reale di distribuzione per fasce di prezzo (6 colonne)
+    span = max(12.0, p_max - p_min)
+    step = max(5, round((span / 6) / 5) * 5)
+    start_bin = max(0, int((p_min // 5) * 5))
+    hist_labels = []
+    hist_counts = []
+    hist_is_bargain = []
+
+    for i in range(6):
+        lo = start_bin + i * step
+        hi = lo + step
+        if i == 5:
+            cnt = sum(1 for p in clean_prices if p >= lo)
+            lbl = f"{lo}€+"
+        else:
+            cnt = sum(1 for p in clean_prices if lo <= p < hi)
+            lbl = f"{lo}-{hi}€"
+        hist_labels.append(lbl)
+        hist_counts.append(cnt)
+        hist_is_bargain.append(lo < buy_max)
+
+    # 2. Salva snapshot odierno e legge eventuale storico su Supabase
     q_norm = re.sub(r"\s+", " ", product_query.strip().lower())
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    hist_rows = []
     try:
         with get_db() as conn, conn.cursor() as c:
             c.execute(
@@ -474,50 +409,44 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
                      max_price = EXCLUDED.max_price,
                      supply_count = EXCLUDED.supply_count,
                      demand_count = EXCLUDED.demand_count""",
-                (q_norm, today_str, p_avg, p_min, p_max, len(active_items), len(demand_items)),
+                (q_norm, today_str, p_avg, p_min, p_max, sample_count, bargain_count),
             )
+            c.execute(
+                """SELECT snap_date, median_price, min_price FROM market_snapshots
+                   WHERE query_norm = %s ORDER BY snap_date DESC LIMIT %s""",
+                (q_norm, days),
+            )
+            hist_rows = list(reversed(c.fetchall()))
     except Exception:
         pass
 
-    chart_labels = []
-    chart_median = []
-    chart_min = []
-    chart_supply = []
-    chart_demand = []
-
-    for b_idx in range(num_buckets - 1, -1, -1):
-        ts_label = now_ts - (b_idx * bucket_days * 86400)
-        lbl = datetime.fromtimestamp(ts_label, tz=timezone.utc).strftime("%d/%m")
-        b_list = buckets.get(b_idx, [])
-        chart_labels.append(lbl)
-        if b_list:
-            b_prices = sorted(x["price"] for x in b_list)
-            chart_median.append(round(statistics.median(b_prices), 1))
-            chart_min.append(round(b_prices[0], 1))
-            chart_supply.append(len(b_list))
-            chart_demand.append(sum(1 for x in b_list if x["high_demand"]))
-        else:
-            chart_median.append(None)
-            chart_min.append(None)
-            chart_supply.append(0)
-            chart_demand.append(0)
+    if len(hist_rows) >= 2:
+        trend_is_historical = True
+        trend_labels = [r[0][5:].replace("-", "/") for r in hist_rows]
+        trend_median = [float(r[1]) for r in hist_rows]
+        trend_min = [float(r[2]) for r in hist_rows]
+    else:
+        # Se è il primo giorno di rilevazione, mostra la curva dei percentili reali dal minimo al massimo
+        trend_is_historical = False
+        trend_labels = ["Minimo", "25° Perc. (Affare)", "Mediana Mercato", "75° Perc.", "Massimo"]
+        trend_median = [p_min, p25, p_avg, p75, p_max]
+        trend_min = [buy_min, buy_max, buy_max, buy_max, buy_max]
 
     ai_prompt = f"""
     Sei un analista di mercato per reselling sull'usato (Vinted Italia).
-    Analizza questi DATI REALI appena estratti per il prodotto "{product_query}" (finestra: ultimi {days} giorni):
+    Analizza questi DATI REALI appena estratti per il prodotto "{product_query}" (finestra: {days} giorni):
     - Campione reale analizzato: {sample_count} annunci ({data_source_label})
-    - Prezzo minimo reale: {p_min}€ | Mediana reale: {p_avg}€ | Massimo reale: {p_max}€
+    - Prezzo minimo reale: {p_min}€ | 25° percentile: {p25}€ | Mediana reale: {p_avg}€ | 75° percentile: {p75}€ | Massimo: {p_max}€
     - Fascia acquisto target per fare profitto: {buy_min}€ - {buy_max}€ (margine netto stimato: +{net_profit}€)
-    - Indice domanda (annunci già venduti/riservati o con >=4 preferiti): {demand_ratio_pct}% (media {avg_favs} preferiti ad annuncio)
-    - Serie prezzi mediani nel periodo: {chart_median}
-    - Serie offerta (annunci usciti) vs domanda assorbita: {list(zip(chart_supply, chart_demand))}
+    - Quota annunci già in fascia affare (<={buy_max}€): {bargain_share_pct}% ({bargain_count} su {sample_count})
+    - Distribuzione fasce prezzo: {list(zip(hist_labels, hist_counts))}
 
     Restituisci un'analisi concreta, sincera e basata solo sui numeri sopra:
     - 'product_name': nome preciso e pulito del prodotto.
     - 'verdict_badge': una tra "OTTIMO PER RESELLING", "BUONO SOLO A PREZZO AFFARE", "MERCATO LENTO / RISCHIOSO".
     - 'future_price_trend': una tra "IN RIALZO", "STABILE", "IN CALO".
     - 'liquidity_analysis': 2-3 righe chiare su quanto gira questo prodotto su Vinted e in quale fascia di prezzo viene comprato subito.
-    - 'future_outlook': 3-4 righe strategiche che spiegano se nei prossimi 1-3 mesi verrà richiesto di più o di meno e se il prezzo può salire o scendere (considerando stagionalità, uscita nuovi modelli, reperibilità sul nuovo/usato e trend osservato).
+    - 'future_outlook': 3-4 righe strategiche che spiegano se nei prossimi 1-3 mesi verrà richiesto di più o di meno e se il prezzo può salire o scendere (considerando stagionalità, uscita nuovi modelli, reperibilità sul nuovo/usato e distribuzione prezzi osservata).
     - 'buying_checklist': 3 controlli rapidi da fare nelle foto prima di comprare.
     - 'suggested_queries': 2 query brevi (max 2-3 parole) per il monitoraggio automatico.
     - 'suggested_excludes': parole da escludere nel titolo (es. ["rotto", "solo scatola", "ricambi"]).
@@ -535,13 +464,14 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
         expected_net_profit=net_profit,
         sample_count=sample_count,
         data_source_label=data_source_label,
-        demand_ratio_pct=demand_ratio_pct,
-        avg_favourites=avg_favs,
-        chart_labels=chart_labels,
-        chart_median_prices=chart_median,
-        chart_min_prices=chart_min,
-        chart_supply_counts=chart_supply,
-        chart_demand_counts=chart_demand,
+        bargain_share_pct=bargain_share_pct,
+        hist_labels=hist_labels,
+        hist_counts=hist_counts,
+        hist_is_bargain=hist_is_bargain,
+        trend_labels=trend_labels,
+        trend_median=trend_median,
+        trend_min=trend_min,
+        trend_is_historical=trend_is_historical,
         verdict_badge=ai_report.verdict_badge,
         future_price_trend=ai_report.future_price_trend,
         liquidity_analysis=ai_report.liquidity_analysis,
@@ -886,7 +816,6 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge-green { background:rgba(16,185,129,.15); color:var(--green); }
   .badge-gold { background:rgba(245,158,11,.15); color:var(--gold); }
   .badge-blue { background:rgba(14,165,233,.15); color:#38bdf8; }
-  .badge-red { background:rgba(239,68,68,.15); color:var(--red); }
   .search-item { padding:12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; }
   .search-top { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
   .sugg-box { margin-top:10px; padding:11px 12px; border-radius:9px; background:rgba(245,158,11,.08); border:1px solid rgba(245,158,11,.35); font-size:0.83rem; }
@@ -904,7 +833,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .charts-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin:16px 0; }
   .chart-card { background:#0b0f19; border:1px solid var(--border); border-radius:12px; padding:14px; }
   .chart-card h4 { font-size:0.84rem; color:#cbd5e1; margin-bottom:10px; }
-  .chart-wrap { position:relative; height:220px; width:100%; }
+  .chart-wrap { position:relative; height:225px; width:100%; }
   .analyst-box { background:#0b0f19; border:1px solid rgba(0,149,163,.45); border-radius:12px; padding:15px; margin:14px 0; }
   .analyst-box h4 { color:#38bdf8; margin-bottom:8px; font-size:0.95rem; }
   .analyst-box p { font-size:0.87rem; color:#cbd5e1; line-height:1.52; margin-bottom:10px; }
@@ -1056,15 +985,15 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="tab-price" class="hidden">
       <div class="panel">
         <div class="panel-header">
-          <strong>📊 Analisi Mercato Vinted (Dati Reali + Trendline + Domanda)</strong>
+          <strong>📊 Analisi Mercato Vinted (Dati Reali + Distribuzione + Trend)</strong>
           <span style="font-size:0.8rem; color:var(--muted);">100% dati reali estratti dagli annunci Vinted</span>
         </div>
         <div class="row" style="align-items:stretch;">
           <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. Nintendo Switch Lite, Logitech G Pro X Superlight, RAM DDR4 32GB...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
           <select id="pc-days" style="width:auto; margin-bottom:0;" onchange="if(document.getElementById('pc-input').value.trim()) runPriceCheck()">
-            <option value="7">Ultimi 7 giorni</option>
-            <option value="30" selected>Ultimi 30 giorni</option>
-            <option value="90">Ultimi 90 giorni</option>
+            <option value="7">Finestra 7 giorni</option>
+            <option value="30" selected>Finestra 30 giorni</option>
+            <option value="90">Finestra 90 giorni</option>
           </select>
           <button id="pc-btn" onclick="runPriceCheck()">🔍 Analizza Mercato</button>
         </div>
@@ -1098,19 +1027,19 @@ HTML_PAGE = """<!DOCTYPE html>
               <strong id="pc-buy-range" style="color:var(--green);"></strong>
             </div>
             <div class="pc-box">
-              <small>🔥 Indice Domanda</small>
+              <small>🔥 Annunci in Fascia Affare</small>
               <strong id="pc-demand" style="color:#fbbf24;"></strong>
             </div>
           </div>
 
           <div class="charts-grid">
             <div class="chart-card">
-              <h4>📈 Trendline Prezzi Reali Vinted (€)</h4>
-              <div class="chart-wrap"><canvas id="priceTrendChart"></canvas></div>
+              <h4>📊 Istogramma Fasce di Prezzo (Verde = Zona Affare)</h4>
+              <div class="chart-wrap"><canvas id="demandHistChart"></canvas></div>
             </div>
             <div class="chart-card">
-              <h4>📊 Istogramma Offerta vs Domanda Assorbita</h4>
-              <div class="chart-wrap"><canvas id="demandHistChart"></canvas></div>
+              <h4 id="trend-chart-title">📈 Curva Prezzi & Soglia Acquisto (€)</h4>
+              <div class="chart-wrap"><canvas id="priceTrendChart"></canvas></div>
             </div>
           </div>
 
@@ -1231,30 +1160,56 @@ function renderMarketCharts(data) {
   if (priceChartInstance) priceChartInstance.destroy();
   if (demandChartInstance) demandChartInstance.destroy();
 
+  const barColors = data.hist_is_bargain.map(ok => ok ? 'rgba(16,185,129,0.85)' : 'rgba(56,189,248,0.65)');
+  const ctxHist = document.getElementById('demandHistChart').getContext('2d');
+  demandChartInstance = new Chart(ctxHist, {
+    type: 'bar',
+    data: {
+      labels: data.hist_labels,
+      datasets: [{
+        label: 'Numero Annunci Reali',
+        data: data.hist_counts,
+        backgroundColor: barColors,
+        borderRadius: 6,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
+        y: { beginAtZero: true, ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
+      },
+    },
+  });
+
+  document.getElementById('trend-chart-title').textContent = data.trend_is_historical
+    ? '📈 Trendline Storica Prezzi (€)'
+    : '📈 Curva Percentili Mercato vs Tetto Acquisto (€)';
+
   const ctxPrice = document.getElementById('priceTrendChart').getContext('2d');
   priceChartInstance = new Chart(ctxPrice, {
     type: 'line',
     data: {
-      labels: data.chart_labels,
+      labels: data.trend_labels,
       datasets: [
         {
-          label: 'Mediana Reale (€)',
-          data: data.chart_median_prices,
+          label: data.trend_is_historical ? 'Mediana (€)' : 'Curva Prezzi Reali (€)',
+          data: data.trend_median,
           borderColor: '#38bdf8',
-          backgroundColor: 'rgba(56,189,248,0.15)',
+          backgroundColor: 'rgba(56,189,248,0.16)',
           borderWidth: 2.5,
-          tension: 0.3,
-          spanGaps: true,
+          tension: 0.32,
           fill: true,
         },
         {
-          label: 'Prezzo Minimo (€)',
-          data: data.chart_min_prices,
+          label: data.trend_is_historical ? 'Minimo (€)' : 'Tetto Acquisto Bot (€)',
+          data: data.trend_min,
           borderColor: '#10b981',
           borderDash: [5, 4],
           borderWidth: 2,
-          tension: 0.3,
-          spanGaps: true,
+          tension: 0.2,
         },
       ],
     },
@@ -1265,37 +1220,6 @@ function renderMarketCharts(data) {
       scales: {
         x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
         y: { ticks: { color: '#94a3b8', font: { size: 10 }, callback: v => v + '€' }, grid: { color: '#1f293d' } },
-      },
-    },
-  });
-
-  const ctxDemand = document.getElementById('demandHistChart').getContext('2d');
-  demandChartInstance = new Chart(ctxDemand, {
-    type: 'bar',
-    data: {
-      labels: data.chart_labels,
-      datasets: [
-        {
-          label: 'Annunci Pubblicati (Offerta)',
-          data: data.chart_supply_counts,
-          backgroundColor: 'rgba(56,189,248,0.65)',
-          borderRadius: 4,
-        },
-        {
-          label: 'Venduti / Alta Richiesta',
-          data: data.chart_demand_counts,
-          backgroundColor: 'rgba(16,185,129,0.85)',
-          borderRadius: 4,
-        },
-      ],
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
-      scales: {
-        x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
-        y: { beginAtZero: true, ticks: { color: '#94a3b8', font: { size: 10 }, stepSize: 1 }, grid: { color: '#1f293d' } },
       },
     },
   });
@@ -1322,7 +1246,7 @@ async function runPriceCheck() {
     document.getElementById('pc-avg').textContent = `${data.used_price_avg}€`;
     document.getElementById('pc-max').textContent = `${data.used_price_max}€`;
     document.getElementById('pc-buy-range').textContent = `${data.recommended_buy_min}€ - ${data.recommended_buy_max}€`;
-    document.getElementById('pc-demand').textContent = `${data.demand_ratio_pct}% (★ ${data.avg_favourites})`;
+    document.getElementById('pc-demand').textContent = `${data.bargain_share_pct}% sotto ${data.recommended_buy_max}€`;
 
     document.getElementById('pc-liquidity').textContent = data.liquidity_analysis;
     document.getElementById('pc-outlook').textContent = data.future_outlook;
