@@ -1,17 +1,12 @@
-import sys
-print("0. Script Python avviato!", flush=True)
-
 import asyncio
-import functools
-import io
+import base64
 import json
 import os
-import random
 import re
-import statistics
 import time
-from datetime import datetime
-from typing import List, Optional
+from datetime import datetime, timezone
+from io import BytesIO
+from typing import List
 from urllib.parse import urlencode
 
 import psycopg
@@ -23,32 +18,30 @@ from PIL import Image
 from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
-print = functools.partial(print, flush=True)
-print("1. Librerie importate correttamente.")
-
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "").strip()
 DATABASE_URL = os.environ["DATABASE_URL"].strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+APP_URL = os.environ.get("APP_URL", "[https://vinted-scraper-ai.vercel.app](https://vinted-scraper-ai.vercel.app)").strip().rstrip("/")
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 15000})
+ai_client = genai.Client(api_key=GEMINI_API_KEY)
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-MAX_CANDIDATES_PER_SEARCH = 6
-CONCURRENCY_LIMIT = 2
-EMPTY_RUNS_THRESHOLD = 12  # ~1 ora a vuoto (12 giri da 5 min)
-QUOTA_EXHAUSTED_ALL = False
+NVIDIA_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_TEXT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
-class SearchConfig(BaseModel):
-    title: str
-    search_queries: List[str]
-    price_min: float
-    price_max: float
-    estimated_market_avg: Optional[float] = None
-    exclude_keywords: List[str]
-    vision_checklist: List[str]
+class DealEvaluation(BaseModel):
+    is_valid_match: bool
+    match_score: int
+    pros: List[str]
+    cons: List[str]
+    estimated_resale: float
+    recommended_offer: float
+    net_margin: float
+    negotiation_message: str
 
 
-class SearchSuggestion(BaseModel):
+class QueryRefinement(BaseModel):
     reason: str
     suggested_queries: List[str]
     suggested_price_min: float
@@ -56,22 +49,11 @@ class SearchSuggestion(BaseModel):
     suggested_excludes: List[str]
 
 
-class DealReport(BaseModel):
-    is_valid_match: bool
-    match_score: int
-    pros: List[str]
-    cons: List[str]
-    estimated_resale_price: float
-    recommended_offer: float
-    net_margin_eur: float
-    negotiation_message: str
-
-
 def get_db():
-    return psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10, prepare_threshold=None)
+    return psycopg.connect(DATABASE_URL, autocommit=True, prepare_threshold=None)
 
 
-def ensure_columns():
+def ensure_schema():
     with get_db() as conn, conn.cursor() as c:
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
@@ -81,451 +63,393 @@ def ensure_columns():
         c.execute("ALTER TABLE searches ADD COLUMN IF NOT EXISTS ai_suggestion_json TEXT DEFAULT NULL")
 
 
-def score_to_tier(score: int) -> str:
-    if score >= 10:
-        return "S"
-    if score >= 8:
-        return "A"
-    if score == 7:
-        return "B"
-    if score == 6:
-        return "C"
-    if score == 5:
-        return "D"
-    if score >= 3:
-        return "E"
-    return "F"
+def _extract_json_block(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    return m.group(0) if m else text
 
 
-def get_market_stats(search_id: int) -> dict:
-    with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT price FROM seen_items WHERE search_id = %s AND price > 5", (search_id,))
-        prices = [row[0] for row in c.fetchall()]
-    if len(prices) < 5:
-        return {"count": len(prices), "median": None, "p25": None}
-    prices.sort()
-    return {
-        "count": len(prices),
-        "median": round(statistics.median(prices), 2),
-        "p25": round(prices[len(prices) // 4], 2),
-    }
-
-
-def download_and_resize_image(url: str) -> Optional[Image.Image]:
-    try:
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=6)
-        if resp.status_code == 200:
-            img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-            img.thumbnail((720, 720))
-            return img
-    except Exception:
-        pass
-    return None
-
-
-async def generate_search_suggestion(raw_prompt: str, config: SearchConfig, raw_found_count: int) -> Optional[SearchSuggestion]:
-    global QUOTA_EXHAUSTED_ALL
-    if QUOTA_EXHAUSTED_ALL:
-        return None
-
-    situation = (
-        "Vinted non sta restituendo nessun nuovo annuncio per queste query (probabilmente query troppo lunghe o specifiche rispetto a come scrivono i venditori)."
-        if raw_found_count == 0
-        else f"Vinted ha trovato {raw_found_count} annunci ma nessuno ha superato i filtri di prezzo/esclusione o il margine minimo di rivendita."
+def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], schema_cls):
+    if not NVIDIA_API_KEY:
+        raise RuntimeError("NVIDIA_API_KEY non configurata")
+    schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
+    full_prompt = (
+        f"{prompt}\n\n"
+        f"Rispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo extra) "
+        f"conforme a questo schema:\n{schema_hint}"
     )
+    model_name = NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL
+    content_parts = [{"type": "text", "text": full_prompt}]
+    for img_b in image_bytes_list[:3]:
+        b64 = base64.b64encode(img_b).decode("utf-8")
+        content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
-    prompt = f"""
-    Sei un esperto di ricerche su Vinted Italia. Una ricerca automatica gira a vuoto da oltre un'ora senza trovare affari validi.
-    Richiesta originale utente: "{raw_prompt}"
-    Configurazione attuale:
-    - Query: {json.dumps(config.search_queries, ensure_ascii=False)}
-    - Prezzo Min/Max: {config.price_min}€ - {config.price_max}€
-    - Esclusioni: {json.dumps(config.exclude_keywords, ensure_ascii=False)}
-    Situazione osservata: {situation}
+    resp = requests.post(
+        "[https://integrate.api.nvidia.com/v1/chat/completions](https://integrate.api.nvidia.com/v1/chat/completions)",
+        headers={
+            "Authorization": f"Bearer {NVIDIA_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model_name,
+            "messages": [{"role": "user", "content": content_parts}],
+            "temperature": 0.2,
+            "max_tokens": 1100,
+        },
+        timeout=35,
+    )
+    resp.raise_for_status()
+    raw_text = resp.json()["choices"][0]["message"]["content"]
+    return schema_cls.model_validate_json(_extract_json_block(raw_text))
 
-    Proponi una modifica concreta e più efficace:
-    - 'reason': spiegazione chiara in 1 frase del perché non sta trovando nulla (es. query troppo lunga, tetto di prezzo troppo basso, o esclusioni che tagliano troppo).
-    - 'suggested_queries': 2 query più ampie e naturali come le scrivono davvero gli utenti su Vinted (max 2-3 parole ciascuna).
-    - 'suggested_price_min' e 'suggested_price_max': fascia di prezzo più realistica per intercettare annunci trattabili.
-    - 'suggested_excludes': lista pulita solo delle parole davvero dannose (non escludere parole utili).
-    """
 
+def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_bytes_list: List[bytes] = None):
+    image_bytes_list = image_bytes_list or []
+    last_err = None
     for model_name in MODELS_PRIORITY:
-        def _call(m=model_name):
-            resp = ai_client.models.generate_content(
-                model=m,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=SearchSuggestion,
-                    temperature=0.3,
-                ),
-            )
-            return SearchSuggestion.model_validate_json(resp.text)
-
         try:
-            return await asyncio.wait_for(asyncio.to_thread(_call), timeout=14)
-        except Exception as e:
-            err_str = str(e)
-            if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404", "NOT_FOUND")):
-                continue
-            break
-    return None
-
-
-async def analyze_item_with_ai(item: dict, config: SearchConfig, market_stats: dict) -> Optional[DealReport]:
-    global QUOTA_EXHAUSTED_ALL
-    if QUOTA_EXHAUSTED_ALL:
-        return None
-
-    photo_urls = item.get("photos", [])[:4]
-    downloaded_imgs = await asyncio.gather(*[asyncio.to_thread(download_and_resize_image, u) for u in photo_urls])
-    contents = [img for img in downloaded_imgs if img is not None]
-
-    if market_stats["median"]:
-        stats_text = f"Mediana osservata su {market_stats['count']} annunci: {market_stats['median']}€ (25° percentile: {market_stats['p25']}€)."
-    elif config.estimated_market_avg:
-        stats_text = f"Prezzo medio stimato dell'usato in Italia per questo bene: {config.estimated_market_avg}€."
-    else:
-        stats_text = "Basati sui prezzi reali dell'usato in Italia."
-
-    prompt = f"""
-    Sei un esperto di flipping sull'usato (Vinted Italia). Analizza questo annuncio con regole realistiche di trattativa:
-    1. LIMITE PIATTAFORMA VINTED: su Vinted non è possibile offrire meno del 60% del prezzo richiesto. Quindi 'recommended_offer' DEVE essere sempre almeno il 65-70% di {item['price']}€ (sconto massimo 30-35%, mai offerte al -50% o -60%).
-    2. FILTRO FUORI MERCATO: se il prezzo richiesto ({item['price']}€) è superiore al valore reale di rivendita sull'usato, oppure se offrendo il 65-70% di {item['price']}€ il margine netto ('net_margin_eur') risulta inferiore a 12€, imposta 'is_valid_match': false e 'match_score': 1 (non ha senso trattare su prezzi gonfiati).
-    3. SCALA VOTI (solo se is_valid_match=true): 10 = affare imperdibile Tier S (margine >35€ già al prezzo richiesto o con -15%), 8-9 = ottimo affare Tier A, 6-7 = buono con trattativa, <=5 = margine basso.
-    4. MESSAGGIO TRATTATIVA: scrivi un messaggio breve, educato e amichevole in italiano (senza mai dire "il tuo prezzo è fuori mercato" o fare polemica), proponendo 'recommended_offer' con acquisto immediato.
-
-    OBIETTIVO: {config.title}
-    CHECKLIST: {json.dumps(config.vision_checklist, ensure_ascii=False)}
-    DATI MERCATO: {stats_text}
-    ANNUNCIO: Titolo: {item['title']} | Prezzo: {item['price']}€ | Info: {item.get('raw_info', '')} | Descrizione: {item.get('description', '')}
-    """
-    contents.append(prompt)
-
-    quota_errors = 0
-    for model_name in MODELS_PRIORITY:
-        def _call(m=model_name):
-            resp = ai_client.models.generate_content(
-                model=m,
+            response = ai_client.models.generate_content(
+                model=model_name,
                 contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=DealReport,
+                    response_schema=schema_cls,
                     temperature=0.2,
                 ),
             )
-            return DealReport.model_validate_json(resp.text)
-
-        try:
-            report = await asyncio.wait_for(asyncio.to_thread(_call), timeout=16)
-            if item["price"] > 0:
-                min_allowed_offer = round(item["price"] * 0.65, 2)
-                if report.recommended_offer < min_allowed_offer:
-                    report.recommended_offer = min_allowed_offer
-                    report.net_margin_eur = round(report.estimated_resale_price - min_allowed_offer, 2)
-                    if report.net_margin_eur < 12:
-                        report.is_valid_match = False
-                        report.match_score = 1
-            return report
+            return schema_cls.model_validate_json(response.text)
         except Exception as e:
+            last_err = e
             err_str = str(e)
-            if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404", "NOT_FOUND")) or "Timeout" in type(e).__name__:
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    quota_errors += 1
-                print(f"  [~] {model_name} non disponibile su '{item['title'][:30]}', provo fallback...")
+            if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404")):
                 continue
-            print(f"  [!] Errore Gemini ({model_name}) su '{item['title'][:30]}': {e}")
-            break
+            raise
 
-    if quota_errors >= len(MODELS_PRIORITY):
-        QUOTA_EXHAUSTED_ALL = True
-        print("  [STOP] Quota giornaliera esaurita su tutti i modelli Gemini fino al reset delle 09:00.")
-    return None
+    if NVIDIA_API_KEY:
+        print(f"    🔄 Gemini in pausa/quota -> fallback su NVIDIA NIM ({NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL})")
+        return call_nvidia_multimodal_json(prompt_text, image_bytes_list, schema_cls)
+
+    raise last_err
 
 
-def send_telegram_alert(user_id: int, item: dict, report: DealReport, search_title: str, price_drop_from: Optional[float] = None):
-    if not TELEGRAM_BOT_TOKEN:
-        return
-    with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT telegram_chat_id, telegram_enabled FROM users WHERE id = %s", (user_id,))
-        row = c.fetchone()
-    if not row or not row[0] or not row[1]:
-        return
-
-    chat_id = row[0]
-    tier = score_to_tier(report.match_score)
-    pros_txt = "\n".join([f"• {p}" for p in report.pros]) or "• Nessuno"
-    cons_txt = "\n".join([f"• {c}" for c in report.cons]) or "• Nessuno"
-    safe_title = item["title"].replace("*", "").replace("_", "").replace("`", "")
-    header = (
-        f"📉 *RIBASSO PREZZO ({price_drop_from:.2f}€ → {item['price']:.2f}€) — TIER {tier}*\n"
-        if price_drop_from
-        else f"🔥 *TIER {tier} ({report.match_score}/10)*\n"
-    )
-    caption = (
-        f"{header}"
-        f"📂 _{search_title}_\n\n"
-        f"📌 *{safe_title}*\n"
-        f"💶 *Richiesti:* {item['price']:.2f}€ | *Offri:* *{report.recommended_offer:.2f}€* | *Netto:* *+{report.net_margin_eur:.2f}€*\n\n"
-        f"✅ *PRO:*\n{pros_txt}\n\n"
-        f"⚠️ *CONTRO:*\n{cons_txt}\n\n"
-        f"💬 `{report.negotiation_message}`\n\n"
-        f"🔗 [Apri su Vinted]({item['url']})"
-    )
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+def download_and_compress_image(url: str) -> bytes | None:
     try:
-        if item.get("photos"):
-            requests.post(f"{api_url}/sendPhoto", json={
-                "chat_id": chat_id, "photo": item["photos"][0], "caption": caption[:1020], "parse_mode": "Markdown"
-            }, timeout=8)
-        else:
-            requests.post(f"{api_url}/sendMessage", json={
-                "chat_id": chat_id, "text": caption, "parse_mode": "Markdown"
-            }, timeout=8)
-        print(f"  [TG] Alert Tier {tier} inviato per '{item['title'][:35]}'")
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=8)
+        if resp.status_code != 200:
+            return None
+        img = Image.open(BytesIO(resp.content)).convert("RGB")
+        img.thumbnail((640, 640))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=70)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def send_telegram_alert(chat_id: int, search_title: str, item: dict, ev: DealEvaluation, price_drop_from: float = None):
+    if not TELEGRAM_BOT_TOKEN or not chat_id:
+        return
+    drop_line = f"📉 *RIBASSO PREZZO!* Era `{price_drop_from}€` → ora `{item['price']}€`\n" if price_drop_from else ""
+    text = (
+        f"🔥 *AFFARE VINTED ({ev.match_score}/10)*\n"
+        f"{drop_line}"
+        f"📂 Ricerca: _{search_title}_\n"
+        f"📦 *{item['title'][:75]}*\n\n"
+        f"💶 Richiesti: *{item['price']}€* | 🎯 Offri: *{ev.recommended_offer}€*\n"
+        f"📈 Rivendita st.: *{ev.estimated_resale}€* (Netto: *+{ev.net_margin}€*)\n\n"
+        f"💬 *Messaggio pronto:*\n`{ev.negotiation_message}`\n\n"
+        f"🔗 [Apri su Vinted]({item['url']}) · [Dashboard]({APP_URL})"
+    )
+    try:
+        requests.post(
+            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": False},
+            timeout=10,
+        )
     except Exception as e:
-        print(f"  [!] Errore Telegram: {e}")
-
-
-def parse_price(text: str) -> float:
-    matches = re.findall(r"(?:(\d+[.,]\d{2}|\d+)\s*€|€\s*(\d+[.,]\d{2}|\d+))", text.replace("\xa0", " "))
-    prices = [float((m1 or m2).replace(",", ".")) for m1, m2 in matches]
-    return prices[0] if prices else 0.0
+        print(f"  ⚠️ Errore invio Telegram: {e}")
 
 
 async def cleanup_sold_deals():
+    """Controlla a rotazione gli annunci aperti nella Tier List ed elimina quelli già venduti su Vinted."""
     with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT id, url, title FROM deals WHERE COALESCE(status, 'open') = 'open' AND match_score >= 8 LIMIT 8")
+        c.execute("""
+            SELECT id, url, title FROM deals
+            WHERE COALESCE(status, 'open') = 'open' AND match_score >= 6
+            ORDER BY RANDOM() LIMIT 12
+        """)
         rows = c.fetchall()
+
     if not rows:
         return
-    print(f"  [Cleanup] Verifico disponibilità di {len(rows)} annunci Tier S/A...")
+
+    removed = 0
     for deal_id, url, title in rows:
         try:
-            resp = await asyncio.to_thread(cffi_requests.get, url, impersonate="chrome124", timeout=6)
-            is_gone = resp.status_code == 404 or ('"is_closed":true' in resp.text) or ("Venduto" in resp.text and "Compra subito" not in resp.text)
-            if is_gone:
+            resp = cffi_requests.get(url, impersonate="chrome124", timeout=7)
+            html_low = resp.text.lower()
+            is_sold = (
+                resp.status_code == 404
+                or '"is_closed":true' in html_low
+                or ('"venduto"' in html_low and '"compra subito"' not in html_low)
+            )
+            if is_sold:
                 with get_db() as conn, conn.cursor() as c:
                     c.execute("DELETE FROM deals WHERE id = %s", (deal_id,))
-                print(f"  [Cleanup] Rimosso annuncio venduto: '{title[:35]}'")
+                removed += 1
+                print(f"  🧹 Rimosso annuncio già venduto: {title[:45]}")
         except Exception:
             pass
+    if removed:
+        print(f"✅ Pulizia completata: {removed} annunci venduti rimossi dalla Tier List.")
 
 
-async def scrape_vinted_pages(query: str, price_from: float, price_to: float, search_id: int, max_pages: int = 2) -> List[dict]:
-    collected = []
-    print(f"  [Vinted] Avvio Chromium per query='{query}' ({price_from}€ - {price_to}€)...")
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            locale="it-IT",
-        )
-        page = await context.new_page()
-        raw_cards = []
-        for page_num in range(1, max_pages + 1):
-            params = urlencode({"search_text": query, "price_from": int(price_from), "price_to": int(price_to), "order": "newest_first", "page": page_num})
-            url = f"https://www.vinted.it/catalog?{params}"
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=18000)
-                await page.wait_for_selector("a[href*='/items/']", timeout=8000)
-                await page.wait_for_timeout(800)
-            except Exception as e:
-                print(f"  [Vinted] Pagina {page_num} interrotta: {e}")
-                break
+def generate_ai_refinement(raw_prompt: str, config: dict) -> QueryRefinement | None:
+    prompt = f"""
+    Questa ricerca su Vinted Italia non sta trovando annunci validi da diverse scansioni consecutive:
+    - Richiesta originale utente: "{raw_prompt}"
+    - Query attuali: {config.get('search_queries')}
+    - Budget attuale: {config.get('price_min')}€ - {config.get('price_max')}€
+    - Esclusioni attuali: {config.get('exclude_keywords')}
 
-            cards = await page.evaluate("""
-                () => Array.from(document.querySelectorAll("a[href*='/items/']")).map(a => {
-                    const m = a.href.match(/\\/items\\/(\\d+)/);
-                    if (!m) return null;
-                    const card = a.closest("[data-testid*='grid-item']") || a.parentElement?.parentElement || a;
-                    const img = card.querySelector("img");
-                    return {
-                        id: m[1], url: a.href.split("?")[0],
-                        title: a.getAttribute("title") || img?.alt || "",
-                        raw_text: card.innerText || "",
-                        thumb: img ? (img.src || img.getAttribute("data-src") || "") : ""
-                    };
-                }).filter(Boolean)
-            """)
-            if not cards:
-                break
-            raw_cards.extend(cards)
-            await asyncio.sleep(random.uniform(0.4, 0.8))
-        await browser.close()
-
-    with get_db() as conn, conn.cursor() as c:
-        c.execute("SELECT item_id, price FROM seen_items WHERE search_id = %s", (search_id,))
-        seen_map = {row[0]: (row[1] or 0) for row in c.fetchall()}
-
-        seen_local = set()
-        price_updates = []
-        for card in raw_cards:
-            iid = card["id"]
-            if iid in seen_local:
-                continue
-            seen_local.add(iid)
-            new_price = parse_price(card["raw_text"])
-            price_drop_from = None
-
-            if iid in seen_map:
-                old_price = seen_map[iid]
-                if new_price > 0 and old_price > 0 and (old_price - new_price) >= 2.0:
-                    price_drop_from = old_price
-                    price_updates.append((new_price, iid, search_id))
-                else:
-                    continue
-
-            collected.append({
-                "id": iid,
-                "title": card["title"].split(", prezzo:")[0].strip() or f"Articolo #{iid}",
-                "price": new_price,
-                "previous_price": price_drop_from,
-                "url": card["url"],
-                "raw_info": card["raw_text"].replace("\n", " | "),
-                "photos": [card["thumb"]] if card["thumb"] else [],
-            })
-
-        if price_updates:
-            c.executemany("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", price_updates)
-
-    print(f"  [Vinted] Nuovi annunci o ribassi trovati: {len(collected)}")
-    return collected
-
-
-async def enrich_item(item: dict) -> dict:
+    Suggerisci come ottimizzare i parametri per intercettare annunci reali senza perdere margine:
+    - 'reason': spiegazione chiara in italiano di 1-2 righe sul perché non trova nulla (es. tetto prezzo troppo basso rispetto al mercato usato, query troppo specifica o esclusioni troppo aggressive).
+    - 'suggested_queries': max 2 query più efficaci su Vinted.
+    - 'suggested_price_min': nuovo minimo consigliato.
+    - 'suggested_price_max': nuovo massimo consigliato (realistico per l'usato).
+    - 'suggested_excludes': parole da escludere pulite.
+    """
     try:
-        resp = await asyncio.to_thread(cffi_requests.get, item["url"], impersonate="chrome124", timeout=8)
-        if resp.status_code == 200:
-            html = resp.text
-            photos = [u for u in re.findall(r'https://images\d+\.vinted\.net/t/[^"\'\\]+', html) if "f800" in u or "1000" in u]
-            if photos:
-                item["photos"] = list(dict.fromkeys(photos))
-            desc = re.search(r'<meta property="og:description" content="([^"]*)"', html)
-            if desc:
-                item["description"] = desc.group(1)
+        return call_ai_with_fallback([prompt], QueryRefinement, prompt_text=prompt)
     except Exception:
-        pass
+        return None
+
+
+async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: float) -> List[dict]:
+    params = {
+        "search_text": query,
+        "order": "newest_first",
+        "price_from": int(price_min),
+        "price_to": int(price_max),
+    }
+    url = f"[https://www.vinted.it/catalog](https://www.vinted.it/catalog)?{urlencode(params)}"
+    items = []
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+        await page.wait_for_timeout(2200)
+        raw_items = await page.evaluate("""() => {
+            const results = [];
+            const links = document.querySelectorAll('a[href*="/items/"]');
+            const seen = new Set();
+            for (const a of links) {
+                const href = a.href || '';
+                const m = href.match(/\\/items\\/(\\d+)/);
+                if (!m || seen.has(m[1])) continue;
+                seen.add(m[1]);
+                const card = a.closest('[data-testid*="grid-item"]') || a.parentElement?.parentElement || a;
+                const text = (card.innerText || a.title || '').trim();
+                const img = card.querySelector('img');
+                results.append({
+                    id: m[1],
+                    url: href.split('?')[0],
+                    raw_text: text,
+                    photo: img ? (img.src || img.getAttribute('data-src') || '') : ''
+                });
+                if (results.length >= 25) break;
+            }
+            return results;
+        }""")
+        for r in raw_items:
+            lines = [ln.strip() for ln in r["raw_text"].splitlines() if ln.strip()]
+            price = None
+            for ln in lines:
+                pm = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*€", ln)
+                if pm:
+                    price = float(pm.group(1).replace(",", "."))
+                    break
+            if price is None or price < price_min or price > price_max:
+                continue
+            title = lines[0] if lines else f"Articolo Vinted #{r['id']}"
+            items.append({
+                "id": r["id"],
+                "title": title,
+                "price": price,
+                "url": r["url"],
+                "photos": [r["photo"]] if r["photo"] else [],
+            })
+    except Exception as e:
+        print(f"  ⚠️ Errore scraping catalogo '{query}': {e}")
+    return items
+
+
+async def inspect_item_detail(page, item: dict) -> dict:
+    try:
+        await page.goto(item["url"], wait_until="domcontentloaded", timeout=15000)
+        await page.wait_for_timeout(1200)
+        detail = await page.evaluate("""() => {
+            const h1 = document.querySelector('h1');
+            const descEl = document.querySelector('[itemprop="description"]') || document.querySelector('[data-testid="item-description"]');
+            const imgs = Array.from(document.querySelectorAll('img[src*="vinted"]'))
+                .map(i => i.src)
+                .filter(s => s && !s.includes('avatars') && !s.includes('icon'));
+            return {
+                title: h1 ? h1.innerText.trim() : '',
+                description: descEl ? descEl.innerText.trim() : '',
+                photos: [...new Set(imgs)].slice(0, 4)
+            };
+        }""")
+        if detail.get("title"):
+            item["title"] = detail["title"]
+        item["description"] = detail.get("description", "")
+        if detail.get("photos"):
+            item["photos"] = detail["photos"]
+    except Exception:
+        item["description"] = item.get("description", "")
     return item
 
 
-async def process_candidate(sem: asyncio.Semaphore, idx: int, total: int, item: dict, user_id: int, search_id: int, config: SearchConfig, market_stats: dict) -> bool:
-    if QUOTA_EXHAUSTED_ALL:
-        return False
-    async with sem:
-        if QUOTA_EXHAUSTED_ALL:
-            return False
-        print(f"  [AI {idx}/{total}] Analizzo: '{item['title'][:45]}' ({item['price']}€)")
-        item = await enrich_item(item)
-        report = await analyze_item_with_ai(item, config, market_stats)
-        if not report:
-            return False
-        tier = score_to_tier(report.match_score)
-        print(f"    -> Esito [{idx}/{total}]: valid={report.is_valid_match}, Tier {tier} ({report.match_score}/10), margine={report.net_margin_eur}€")
-        if report.is_valid_match:
-            with get_db() as conn, conn.cursor() as c:
-                c.execute(
-                    """INSERT INTO deals (user_id, item_id, search_id, search_title, title, price, previous_price, url, photos_json,
-                       match_score, pros_json, cons_json, estimated_resale, recommended_offer, net_margin, negotiation_message, created_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT (item_id, search_id) DO UPDATE SET
-                         price = EXCLUDED.price,
-                         previous_price = EXCLUDED.previous_price,
-                         match_score = EXCLUDED.match_score,
-                         recommended_offer = EXCLUDED.recommended_offer,
-                         net_margin = EXCLUDED.net_margin,
-                         negotiation_message = EXCLUDED.negotiation_message""",
-                    (
-                        user_id, item["id"], search_id, config.title, item["title"], item["price"], item.get("previous_price"),
-                        item["url"], json.dumps(item.get("photos", [])), report.match_score, json.dumps(report.pros),
-                        json.dumps(report.cons), report.estimated_resale_price, report.recommended_offer,
-                        report.net_margin_eur, report.negotiation_message, datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    ),
-                )
-            if report.match_score >= 8:
-                send_telegram_alert(user_id, item, report, config.title, price_drop_from=item.get("previous_price"))
-            return True
-        return False
+def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealEvaluation | None:
+    market_avg = config.get("estimated_market_avg") or (config.get("price_max", 100) * 1.35)
+    min_vinted_offer = round(item["price"] * 0.60, 2)
+
+    prompt = f"""
+    Sei un esperto reseller italiano su Vinted. Valuta questo annuncio rispetto alla richiesta utente:
+    - Richiesta utente: "{raw_prompt}"
+    - Checklist visiva: {config.get('vision_checklist', [])}
+    - Titolo annuncio: "{item['title']}"
+    - Descrizione: "{item.get('description', '')[:600]}"
+    - Prezzo richiesto: {item['price']}€
+    - Prezzo medio di rivendita stimato sul mercato usato: {market_avg}€
+
+    REGOLE RIGIDE DI VALUTAZIONE:
+    1. Se l'oggetto è rotto, non funzionante, per ricambi, solo scatola o un accessorio/variante diversa da quanto richiesto, imposta 'is_valid_match': false e 'match_score': 1.
+    2. Calcola 'recommended_offer': su Vinted l'offerta minima consentita dal sistema è il 60% del prezzo richiesto (cioè >= {min_vinted_offer}€). Non proporre mai un'offerta inferiore a {min_vinted_offer}€ e non superare il prezzo richiesto.
+    3. Calcola 'net_margin': 'estimated_resale' meno 'recommended_offer' (considera 0€ di commissioni per chi vende su Vinted).
+    4. Scrivi 'negotiation_message': messaggio breve, educato e diretto in italiano per chiedere lo sconto a 'recommended_offer'€.
+    """
+
+    contents = [prompt]
+    img_bytes_list = []
+    for photo_url in item.get("photos", [])[:3]:
+        img_bytes = download_and_compress_image(photo_url)
+        if img_bytes:
+            img_bytes_list.append(img_bytes)
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+
+    try:
+        return call_ai_with_fallback(contents, DealEvaluation, prompt_text=prompt, image_bytes_list=img_bytes_list)
+    except Exception as e:
+        print(f"  ⚠️ Errore valutazione AI su {item['id']}: {e}")
+        return None
 
 
-async def main():
-    t0 = time.time()
-    print("2. Connessione a Supabase in corso...")
-    ensure_columns()
+async def run_job():
+    ensure_schema()
     await cleanup_sold_deals()
 
     with get_db() as conn, conn.cursor() as c:
         c.execute("""
-            SELECT id, user_id, raw_prompt, config_json, lookback_days, initial_scan_done,
-                   COALESCE(empty_runs, 0), ai_suggestion_json
-            FROM searches WHERE active = 1
+            SELECT s.id, s.user_id, s.raw_prompt, s.config_json, s.lookback_days,
+                   s.initial_scan_done, COALESCE(s.empty_runs, 0), s.ai_suggestion_json,
+                   u.telegram_chat_id, u.telegram_enabled
+            FROM searches s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.active = 1
         """)
         searches = c.fetchall()
 
-    print(f"3. Connesso! Trovate {len(searches)} ricerche attive.")
-    sem = asyncio.Semaphore(CONCURRENCY_LIMIT)
+    if not searches:
+        print("Nessuna ricerca attiva.")
+        return
 
-    for search_id, user_id, raw_prompt, config_json, lookback_days, initial_scan_done, empty_runs, ai_suggestion_json in searches:
-        if QUOTA_EXHAUSTED_ALL:
-            break
-        config = SearchConfig.model_validate_json(config_json)
-        print(f"\n--- Ricerca #{search_id}: '{config.title}' (giri a vuoto: {empty_runs}) ---")
-        market_stats = get_market_stats(search_id)
-        max_pages = 2 if initial_scan_done == 0 else 1
-        candidates = []
-        all_seen_rows = []
-        raw_found_total = 0
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            locale="it-IT",
+        )
+        page = await context.new_page()
 
-        for query in config.search_queries:
-            items = await scrape_vinted_pages(query, config.price_min, config.price_max, search_id, max_pages=max_pages)
-            raw_found_total += len(items)
-            for item in items:
-                all_seen_rows.append((item["id"], search_id, item["price"]))
-                if any(b.lower() in item["title"].lower() for b in config.exclude_keywords):
-                    continue
-                if item["price"] > 0 and (item["price"] < config.price_min or item["price"] > config.price_max):
-                    continue
-                if len(candidates) < MAX_CANDIDATES_PER_SEARCH:
-                    candidates.append(item)
+        for row in searches:
+            sid, uid, raw_prompt, cfg_json, lookback_days, init_done, empty_runs, sugg_json, tg_chat, tg_enabled = row
+            cfg = json.loads(cfg_json)
+            title = cfg.get("title", "Ricerca")
+            queries = cfg.get("search_queries", [])[:2]
+            excludes = [k.lower() for k in cfg.get("exclude_keywords", [])]
+            p_min = float(cfg.get("price_min", 10))
+            p_max = float(cfg.get("price_max", 200))
 
-        if all_seen_rows:
+            print(f"\n🔎 Scansione [{title}] ({p_min}€ - {p_max}€)...")
+            candidates = {}
+            for q in queries:
+                found = await scrape_vinted_catalog(page, q, p_min, p_max)
+                for it in found:
+                    low_t = it["title"].lower()
+                    if any(ex in low_t for ex in excludes):
+                        continue
+                    candidates[it["id"]] = it
+
+            new_or_dropped = []
             with get_db() as conn, conn.cursor() as c:
-                c.executemany(
-                    "INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                    all_seen_rows,
-                )
+                for iid, it in candidates.items():
+                    c.execute("SELECT price FROM seen_items WHERE item_id = %s AND search_id = %s", (iid, sid))
+                    seen_row = c.fetchone()
+                    if not seen_row:
+                        c.execute("INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s)", (iid, sid, it["price"]))
+                        new_or_dropped.append((it, None))
+                    elif it["price"] < float(seen_row[0]) - 0.5:
+                        old_p = float(seen_row[0])
+                        c.execute("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", (it["price"], iid, sid))
+                        new_or_dropped.append((it, old_p))
 
-        valid_found = 0
-        if candidates and not QUOTA_EXHAUSTED_ALL:
-            tasks = [
-                process_candidate(sem, i + 1, len(candidates), item, user_id, search_id, config, market_stats)
-                for i, item in enumerate(candidates)
-            ]
-            results = await asyncio.gather(*tasks)
-            valid_found = sum(1 for r in results if r)
-
-        with get_db() as conn, conn.cursor() as c:
-            if initial_scan_done == 0:
-                c.execute("UPDATE searches SET initial_scan_done = 1 WHERE id = %s", (search_id,))
-
-            if valid_found > 0:
-                c.execute("UPDATE searches SET empty_runs = 0, ai_suggestion_json = NULL WHERE id = %s", (search_id,))
-            else:
+            if not new_or_dropped:
                 new_empty = empty_runs + 1
-                c.execute("UPDATE searches SET empty_runs = %s WHERE id = %s", (new_empty, search_id))
-                if new_empty >= EMPTY_RUNS_THRESHOLD and not ai_suggestion_json and not QUOTA_EXHAUSTED_ALL:
-                    print(f"  [Auto-Tune] Genero suggerimento AI per ricerca #{search_id} dopo {new_empty} giri a vuoto...")
-                    sugg = await generate_search_suggestion(raw_prompt or config.title, config, raw_found_total)
+                with get_db() as conn, conn.cursor() as c:
+                    c.execute("UPDATE searches SET empty_runs = %s WHERE id = %s", (new_empty, sid))
+                if new_empty >= 4 and not sugg_json:
+                    sugg = generate_ai_refinement(raw_prompt, cfg)
                     if sugg:
-                        c.execute(
-                            "UPDATE searches SET ai_suggestion_json = %s WHERE id = %s",
-                            (sugg.model_dump_json(), search_id),
-                        )
-                        print(f"  [Auto-Tune] Suggerimento salvato per '{config.title}'!")
+                        with get_db() as conn, conn.cursor() as c:
+                            c.execute("UPDATE searches SET ai_suggestion_json = %s WHERE id = %s", (sugg.model_dump_json(), sid))
+                continue
 
-    print(f"\n4. Scansione completata in {time.time() - t0:.1f}s!")
+            with get_db() as conn, conn.cursor() as c:
+                c.execute("UPDATE searches SET empty_runs = 0, initial_scan_done = 1 WHERE id = %s", (sid,))
+
+            max_evals = 6 if not init_done else 4
+            for it, old_price in new_or_dropped[:max_evals]:
+                it = await inspect_item_detail(page, it)
+                ev = evaluate_deal_multimodal(it, raw_prompt, cfg)
+                if not ev or not ev.is_valid_match:
+                    continue
+
+                now_str = datetime.now(timezone.utc).strftime("%d/%m %H:%M")
+                with get_db() as conn, conn.cursor() as c:
+                    c.execute(
+                        """INSERT INTO deals (
+                            user_id, item_id, search_id, search_title, title, price, url,
+                            photos_json, match_score, pros_json, cons_json, estimated_resale,
+                            recommended_offer, net_margin, negotiation_message, created_at, previous_price
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT (item_id, search_id) DO UPDATE SET
+                            price = EXCLUDED.price,
+                            previous_price = COALESCE(EXCLUDED.previous_price, deals.previous_price),
+                            match_score = EXCLUDED.match_score,
+                            recommended_offer = EXCLUDED.recommended_offer,
+                            net_margin = EXCLUDED.net_margin""",
+                        (
+                            uid, it["id"], sid, title, it["title"], it["price"], it["url"],
+                            json.dumps(it["photos"]), ev.match_score, json.dumps(ev.pros, ensure_ascii=False),
+                            json.dumps(ev.cons, ensure_ascii=False), ev.estimated_resale,
+                            ev.recommended_offer, ev.net_margin, ev.negotiation_message, now_str, old_price,
+                        ),
+                    )
+                print(f"  ✅ Salvato [{ev.match_score}/10] {it['title'][:40]} ({it['price']}€ -> +{ev.net_margin}€)")
+                if ev.match_score >= 8 and tg_enabled and tg_chat:
+                    send_telegram_alert(tg_chat, title, it, ev, price_drop_from=old_price)
+
+        await browser.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(run_job())
