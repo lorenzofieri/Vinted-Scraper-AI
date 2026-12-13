@@ -3,7 +3,6 @@ import base64
 import json
 import os
 import re
-import time
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import List
@@ -19,15 +18,15 @@ from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
-NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "").strip()
+NVIDIA_API_KEY = (os.environ.get("NVIDIA_API_KEY") or "").strip()
 DATABASE_URL = os.environ["DATABASE_URL"].strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-APP_URL = os.environ.get("APP_URL", "[https://vinted-scraper-ai.vercel.app](https://vinted-scraper-ai.vercel.app)").strip().rstrip("/")
+TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+APP_URL = (os.environ.get("APP_URL") or "https://vinted-scraper-ai.vercel.app").strip().rstrip("/")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 NVIDIA_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-NVIDIA_TEXT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+NVIDIA_TEXT_MODEL = "meta/llama-3.3-70b-instruct"
 
 
 class DealEvaluation(BaseModel):
@@ -72,11 +71,14 @@ def _extract_json_block(text: str) -> str:
 def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], schema_cls):
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY non configurata")
-    schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
+    example_fields = {
+        k: v.annotation.__name__ if hasattr(v.annotation, "__name__") else str(v.annotation)
+        for k, v in schema_cls.model_fields.items()
+    }
     full_prompt = (
         f"{prompt}\n\n"
-        f"Rispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo extra) "
-        f"conforme a questo schema:\n{schema_hint}"
+        f"Rispondi SOLO con un oggetto JSON completo e valido con queste esatte chiavi: "
+        f"{json.dumps(example_fields, ensure_ascii=False)}. Nessun testo prima o dopo il JSON."
     )
     model_name = NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL
     content_parts = [{"type": "text", "text": full_prompt}]
@@ -84,22 +86,30 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
         b64 = base64.b64encode(img_b).decode("utf-8")
         content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": "Rispondi esclusivamente in formato JSON valido senza markdown né thinking."},
+            {"role": "user", "content": content_parts if image_bytes_list else full_prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 4096,
+    }
+    if not image_bytes_list:
+        payload["response_format"] = {"type": "json_object"}
+
     resp = requests.post(
-        "[https://integrate.api.nvidia.com/v1/chat/completions](https://integrate.api.nvidia.com/v1/chat/completions)",
+        "https://integrate.api.nvidia.com/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {NVIDIA_API_KEY}",
             "Content-Type": "application/json",
         },
-        json={
-            "model": model_name,
-            "messages": [{"role": "user", "content": content_parts}],
-            "temperature": 0.2,
-            "max_tokens": 1100,
-        },
+        json=payload,
         timeout=35,
     )
     resp.raise_for_status()
-    raw_text = resp.json()["choices"][0]["message"]["content"]
+    msg = resp.json()["choices"][0]["message"]
+    raw_text = (msg.get("content") or "").strip()
     return schema_cls.model_validate_json(_extract_json_block(raw_text))
 
 
@@ -126,7 +136,8 @@ def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_byt
             raise
 
     if NVIDIA_API_KEY:
-        print(f"    🔄 Gemini in pausa/quota -> fallback su NVIDIA NIM ({NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL})")
+        used_model = NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL
+        print(f"    🔄 Gemini in pausa/quota -> fallback su NVIDIA NIM ({used_model})")
         return call_nvidia_multimodal_json(prompt_text, image_bytes_list, schema_cls)
 
     raise last_err
@@ -162,7 +173,7 @@ def send_telegram_alert(chat_id: int, search_title: str, item: dict, ev: DealEva
     )
     try:
         requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage",
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
             json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": False},
             timeout=10,
         )
@@ -213,7 +224,7 @@ def generate_ai_refinement(raw_prompt: str, config: dict) -> QueryRefinement | N
     - Esclusioni attuali: {config.get('exclude_keywords')}
 
     Suggerisci come ottimizzare i parametri per intercettare annunci reali senza perdere margine:
-    - 'reason': spiegazione chiara in italiano di 1-2 righe sul perché non trova nulla (es. tetto prezzo troppo basso rispetto al mercato usato, query troppo specifica o esclusioni troppo aggressive).
+    - 'reason': spiegazione chiara in italiano di 1-2 righe sul perché non trova nulla.
     - 'suggested_queries': max 2 query più efficaci su Vinted.
     - 'suggested_price_min': nuovo minimo consigliato.
     - 'suggested_price_max': nuovo massimo consigliato (realistico per l'usato).
@@ -232,7 +243,8 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
         "price_from": int(price_min),
         "price_to": int(price_max),
     }
-    url = f"[https://www.vinted.it/catalog](https://www.vinted.it/catalog)?{urlencode(params)}"
+    base_url = "https://www.vinted.it/catalog"
+    url = f"{base_url}?{urlencode(params)}"
     items = []
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=22000)
@@ -249,7 +261,7 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
                 const card = a.closest('[data-testid*="grid-item"]') || a.parentElement?.parentElement || a;
                 const text = (card.innerText || a.title || '').trim();
                 const img = card.querySelector('img');
-                results.append({
+                results.push({
                     id: m[1],
                     url: href.split('?')[0],
                     raw_text: text,
