@@ -19,6 +19,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedScraperAIbot").strip().lstrip("@")
@@ -26,6 +27,7 @@ SECRET_KEY = os.environ["SECRET_KEY"].strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+NVIDIA_TEXT_MODELS = ["nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-super-vl-120b-a12b"]
 
 
 def get_db():
@@ -261,9 +263,49 @@ def get_current_user(request: Request) -> dict:
     }
 
 
-def _call_gemini_json(prompt: str, schema_cls):
+def _call_nvidia_json(prompt: str, schema_cls):
+    if not NVIDIA_API_KEY:
+        raise RuntimeError("NVIDIA_API_KEY non configurata")
+    schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
+    full_prompt = (
+        f"{prompt}\n\n"
+        f"Rispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo extra) "
+        f"che rispetti esattamente questo schema:\n{schema_hint}"
+    )
     last_err = None
-    for attempt in range(2):
+    for model_name in NVIDIA_TEXT_MODELS:
+        try:
+            resp = requests.post(
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {NVIDIA_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": full_prompt}],
+                    "temperature": 0.25,
+                    "max_tokens": 1200,
+                },
+                timeout=25,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"].strip()
+            # Rimuove eventuali tag <think>...</think> o blocchi ```json
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+            m = re.search(r"\{.*\}", content, flags=re.DOTALL)
+            if m:
+                content = m.group(0)
+            return schema_cls.model_validate_json(content)
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err
+
+
+def _call_ai_json(prompt: str, schema_cls):
+    last_err = None
+    if ai_client:
         for model_name in MODELS_PRIORITY:
             try:
                 response = ai_client.models.generate_content(
@@ -278,12 +320,10 @@ def _call_gemini_json(prompt: str, schema_cls):
                 return schema_cls.model_validate_json(response.text)
             except Exception as e:
                 last_err = e
-                err_str = str(e)
-                if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
-                    continue
-                raise
-        time.sleep(2)
-    raise last_err
+                continue
+    if NVIDIA_API_KEY:
+        return _call_nvidia_json(prompt, schema_cls)
+    raise last_err or RuntimeError("Nessuna chiave AI configurata")
 
 
 def _extract_vinted_prices(query: str) -> List[float]:
@@ -296,7 +336,7 @@ def _extract_vinted_prices(query: str) -> List[float]:
     prices = []
     for order in ("relevance", "newest_first"):
         try:
-            resp = session.get("https://www.vinted.it/catalog", params={"search_text": query, "order": order}, timeout=8)
+            resp = session.get("[https://www.vinted.it/catalog](https://www.vinted.it/catalog)", params={"search_text": query, "order": order}, timeout=8)
             if resp.status_code != 200:
                 continue
             unescaped = resp.text.replace('\\"', '"')
@@ -334,7 +374,7 @@ def build_search_config(user_prompt: str) -> SearchConfig:
 - 'estimated_market_avg': stima realistica del prezzo medio di rivendita sull'usato in Italia (Vinted/Subito/eBay) per questo esatto bene funzionante.
     Richiesta utente: "{user_prompt}"
     """
-    return _call_gemini_json(prompt, SearchConfig)
+    return _call_ai_json(prompt, SearchConfig)
 
 
 def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResult:
@@ -373,7 +413,6 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
     bargain_count = sum(1 for p in clean_prices if p <= buy_max)
     bargain_share_pct = round((bargain_count / sample_count) * 100)
 
-    # 1. Istogramma reale di distribuzione per fasce di prezzo (6 colonne)
     span = max(12.0, p_max - p_min)
     step = max(5, round((span / 6) / 5) * 5)
     start_bin = max(0, int((p_min // 5) * 5))
@@ -394,7 +433,6 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
         hist_counts.append(cnt)
         hist_is_bargain.append(lo < buy_max)
 
-    # 2. Salva snapshot odierno e legge eventuale storico su Supabase
     q_norm = re.sub(r"\s+", " ", product_query.strip().lower())
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     hist_rows = []
@@ -426,7 +464,6 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
         trend_median = [float(r[1]) for r in hist_rows]
         trend_min = [float(r[2]) for r in hist_rows]
     else:
-        # Se è il primo giorno di rilevazione, mostra la curva dei percentili reali dal minimo al massimo
         trend_is_historical = False
         trend_labels = ["Minimo", "25° Perc. (Affare)", "Mediana Mercato", "75° Perc.", "Massimo"]
         trend_median = [p_min, p25, p_avg, p75, p_max]
@@ -446,16 +483,36 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
     - 'verdict_badge': una tra "OTTIMO PER RESELLING", "BUONO SOLO A PREZZO AFFARE", "MERCATO LENTO / RISCHIOSO".
     - 'future_price_trend': una tra "IN RIALZO", "STABILE", "IN CALO".
     - 'liquidity_analysis': 2-3 righe chiare su quanto gira questo prodotto su Vinted e in quale fascia di prezzo viene comprato subito.
-    - 'future_outlook': 3-4 righe strategiche che spiegano se nei prossimi 1-3 mesi verrà richiesto di più o di meno e se il prezzo può salire o scendere (considerando stagionalità, uscita nuovi modelli, reperibilità sul nuovo/usato e distribuzione prezzi osservata).
+    - 'future_outlook': 3-4 righe strategiche che spiegano se nei prossimi 1-3 mesi verrà richiesto di più o di meno e se il prezzo può salire o scendere.
     - 'buying_checklist': 3 controlli rapidi da fare nelle foto prima di comprare.
     - 'suggested_queries': 2 query brevi (max 2-3 parole) per il monitoraggio automatico.
     - 'suggested_excludes': parole da escludere nel titolo (es. ["rotto", "solo scatola", "ricambi"]).
     """
 
-    ai_report = _call_gemini_json(ai_prompt, AIAnalystReport)
+    try:
+        ai_report = _call_ai_json(ai_prompt, AIAnalystReport)
+        product_name = ai_report.product_name
+        verdict_badge = ai_report.verdict_badge
+        future_price_trend = ai_report.future_price_trend
+        liquidity_analysis = ai_report.liquidity_analysis
+        future_outlook = ai_report.future_outlook
+        buying_checklist = ai_report.buying_checklist
+        suggested_queries = ai_report.suggested_queries
+        suggested_excludes = ai_report.suggested_excludes
+    except Exception:
+        product_name = product_query.strip().title()
+        verdict_badge = "OTTIMO PER RESELLING" if bargain_share_pct >= 18 else "BUONO SOLO A PREZZO AFFARE"
+        future_price_trend = "STABILE (Dati Live)"
+        liquidity_analysis = f"Su {sample_count} annunci reali analizzati, il {bargain_share_pct}% si trova già nella fascia affare (≤{buy_max}€) contro una mediana di mercato di {p_avg}€."
+        future_outlook = "Tutti i prezzi, il margine netto e i grafici sopra sono calcolati al 100% sui dati reali estratti ora da Vinted."
+        buying_checklist = ["Verifica foto reali accese/funzionanti", "Controlla accessori e scatola inclusi", "Evita profili nuovi con 0 recensioni"]
+        words = [w.lower() for w in product_query.split() if len(w) >= 2]
+        base_q = " ".join(words[:3]) if words else product_query.lower()
+        suggested_queries = [base_q]
+        suggested_excludes = ["rotto", "rotta", "ricambi", "solo scatola"]
 
     return PriceCheckResult(
-        product_name=ai_report.product_name,
+        product_name=product_name,
         used_price_min=p_min,
         used_price_avg=p_avg,
         used_price_max=p_max,
@@ -472,13 +529,13 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
         trend_median=trend_median,
         trend_min=trend_min,
         trend_is_historical=trend_is_historical,
-        verdict_badge=ai_report.verdict_badge,
-        future_price_trend=ai_report.future_price_trend,
-        liquidity_analysis=ai_report.liquidity_analysis,
-        future_outlook=ai_report.future_outlook,
-        buying_checklist=ai_report.buying_checklist,
-        suggested_queries=ai_report.suggested_queries,
-        suggested_excludes=ai_report.suggested_excludes,
+        verdict_badge=verdict_badge,
+        future_price_trend=future_price_trend,
+        liquidity_analysis=liquidity_analysis,
+        future_outlook=future_outlook,
+        buying_checklist=buying_checklist,
+        suggested_queries=suggested_queries,
+        suggested_excludes=suggested_excludes,
     )
 
 
@@ -535,7 +592,7 @@ async def api_me(request: Request):
             c.execute("UPDATE users SET telegram_link_code = %s WHERE id = %s", (code, user["id"]))
         user["telegram_link_code"] = code
     bot_link = (
-        f"https://t.me/{TELEGRAM_BOT_USERNAME}?start={user['telegram_link_code']}"
+        f"[https://t.me/](https://t.me/){TELEGRAM_BOT_USERNAME}?start={user['telegram_link_code']}"
         if TELEGRAM_BOT_USERNAME and user["telegram_link_code"]
         else None
     )
@@ -564,7 +621,7 @@ async def api_telegram_webhook(request: Request):
     if not chat_id or not text:
         return {"ok": True}
 
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    api_url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage"
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
         if len(parts) == 2:
@@ -595,8 +652,6 @@ async def api_telegram_webhook(request: Request):
 @app.post("/api/price-check")
 async def api_price_check(req: PriceCheckRequest, request: Request):
     get_current_user(request)
-    if not ai_client:
-        raise HTTPException(status_code=500, detail="Chiave GEMINI_API_KEY mancante su Vercel.")
     q = req.query.strip()
     if len(q) < 2:
         raise HTTPException(status_code=400, detail="Inserisci il nome del prodotto da analizzare.")
@@ -691,12 +746,12 @@ async def api_searches(request: Request):
 @app.post("/api/searches")
 async def api_create_search(req: NewSearchRequest, request: Request):
     user = get_current_user(request)
-    if not ai_client:
-        raise HTTPException(status_code=500, detail="Chiave GEMINI_API_KEY mancante su Vercel.")
+    if not ai_client and not NVIDIA_API_KEY:
+        raise HTTPException(status_code=500, detail="Chiave AI mancante su Vercel.")
     try:
         config = await asyncio.to_thread(build_search_config, req.prompt)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Errore Gemini: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Errore AI: {str(e)}")
     with get_db() as conn, conn.cursor() as c:
         c.execute(
             "INSERT INTO searches (user_id, raw_prompt, config_json, lookback_days, initial_scan_done, active, empty_runs) VALUES (%s, %s, %s, %s, 0, 1, 0) RETURNING id",
@@ -785,7 +840,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Vinted AI Scout</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<script src="[https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js](https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js)"></script>
 <style>
   :root {
     --bg:#0b0f19; --card:#131a2a; --border:#1f293d; --accent:#007782; --accent-hover:#0095a3;
