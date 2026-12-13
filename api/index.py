@@ -7,7 +7,8 @@ import re
 import secrets
 import statistics
 import time
-from datetime import datetime
+from collections import defaultdict
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import psycopg
@@ -88,6 +89,19 @@ def init_db():
                 UNIQUE(item_id, search_id)
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS market_snapshots (
+                id SERIAL PRIMARY KEY,
+                query_norm TEXT NOT NULL,
+                snap_date TEXT NOT NULL,
+                median_price REAL,
+                min_price REAL,
+                max_price REAL,
+                supply_count INTEGER,
+                demand_count INTEGER,
+                UNIQUE(query_norm, snap_date)
+            )
+        """)
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
@@ -151,6 +165,17 @@ class SearchConfig(BaseModel):
     vision_checklist: List[str]
 
 
+class AIAnalystReport(BaseModel):
+    product_name: str
+    verdict_badge: str
+    future_price_trend: str
+    liquidity_analysis: str
+    future_outlook: str
+    buying_checklist: List[str]
+    suggested_queries: List[str]
+    suggested_excludes: List[str]
+
+
 class PriceCheckResult(BaseModel):
     product_name: str
     used_price_min: float
@@ -159,10 +184,21 @@ class PriceCheckResult(BaseModel):
     recommended_buy_min: float
     recommended_buy_max: float
     expected_net_profit: float
-    suggested_queries: List[str]
-    suggested_excludes: List[str]
-    market_notes: str
     sample_count: int = 0
+    demand_ratio_pct: int = 0
+    avg_favourites: float = 0.0
+    chart_labels: List[str] = []
+    chart_median_prices: List[Optional[float]] = []
+    chart_min_prices: List[Optional[float]] = []
+    chart_supply_counts: List[int] = []
+    chart_demand_counts: List[int] = []
+    verdict_badge: str = ""
+    future_price_trend: str = ""
+    liquidity_analysis: str = ""
+    future_outlook: str = ""
+    buying_checklist: List[str] = []
+    suggested_queries: List[str] = []
+    suggested_excludes: List[str] = []
 
 
 class AuthRequest(BaseModel):
@@ -186,6 +222,7 @@ class UpdateSearchRequest(BaseModel):
 
 class PriceCheckRequest(BaseModel):
     query: str
+    days: int = 30
 
 
 class TelegramToggleRequest(BaseModel):
@@ -234,7 +271,7 @@ def _call_gemini_json(prompt: str, schema_cls):
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=schema_cls,
-                        temperature=0.2,
+                        temperature=0.25,
                     ),
                 )
                 return schema_cls.model_validate_json(response.text)
@@ -248,22 +285,68 @@ def _call_gemini_json(prompt: str, schema_cls):
     raise last_err
 
 
-def _fetch_vinted_live_prices(query: str) -> List[float]:
+def _extract_vinted_items_deep(query: str) -> List[dict]:
+    """Estrae annunci reali con prezzo, timestamp creazione, preferiti e stato venduto/riservato."""
     url = "https://www.vinted.it/catalog"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8",
     }
-    try:
-        resp = requests.get(url, params={"search_text": query, "order": "relevance"}, headers=headers, timeout=8)
-        if resp.status_code == 200:
-            raw_prices = re.findall(r'"amount"\s*:\s*"(\d+(?:\.\d+)?)"', resp.text)
-            prices = [float(p) for p in raw_prices if 5.0 <= float(p) <= 2000.0]
-            return prices[:60]
-    except Exception:
-        pass
-    return []
+    items_by_id = {}
+    now_ts = int(time.time())
+
+    # Interroga sia rilevanza che più recenti (pagine 1 e 2) per avere distribuzione temporale reale
+    queries_plan = [
+        {"search_text": query, "order": "newest_first", "page": 1},
+        {"search_text": query, "order": "newest_first", "page": 2},
+        {"search_text": query, "order": "relevance", "page": 1},
+    ]
+
+    for params in queries_plan:
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=8)
+            if resp.status_code != 200:
+                continue
+            html = resp.text
+
+            # Estrae blocchi JSON degli item inclusi nell'HTML Next.js/Vinted
+            # Pattern robusto per id, price amount, created_at_ts, favourite_count, is_closed/is_reserved
+            chunks = re.split(r'(?="id"\s*:\s*\d{7,12}\s*,)', html)
+            for ch in chunks[1:]:
+                id_m = re.match(r'"id"\s*:\s*(\d{7,12})', ch)
+                if not id_m:
+                    continue
+                iid = id_m.group(1)
+                head = ch[:1800]
+                price_m = re.search(r'"amount"\s*:\s*"(\d+(?:\.\d+)?)"', head)
+                if not price_m:
+                    continue
+                price = float(price_m.group(1))
+                if price < 5.0 or price > 2500.0:
+                    continue
+
+                ts_m = re.search(r'"created_at_ts"\s*:\s*(\d{9,11})', head)
+                if not ts_m:
+                    # Fallback su photo high_resolution timestamp se created_at_ts non esposto
+                    ts_m = re.search(r'"timestamp"\s*:\s*(\d{9,11})', head)
+                created_ts = int(ts_m.group(1)) if ts_m else now_ts
+
+                fav_m = re.search(r'"favourite_count"\s*:\s*(\d+)', head)
+                favs = int(fav_m.group(1)) if fav_m else 0
+
+                closed = bool(re.search(r'"is_closed"\s*:\s*true|"is_reserved"\s*:\s*true', head))
+                items_by_id[iid] = {
+                    "id": iid,
+                    "price": price,
+                    "created_ts": created_ts,
+                    "favs": favs,
+                    "high_demand": closed or favs >= 4,
+                }
+        except Exception:
+            continue
+
+    return list(items_by_id.values())
 
 
 def build_search_config(user_prompt: str) -> SearchConfig:
@@ -280,49 +363,137 @@ def build_search_config(user_prompt: str) -> SearchConfig:
     return _call_gemini_json(prompt, SearchConfig)
 
 
-def estimate_market_price(product_query: str) -> PriceCheckResult:
-    live_prices = _fetch_vinted_live_prices(product_query)
-    sample_count = 0
-    if len(live_prices) >= 6:
-        live_prices.sort()
-        trim = max(1, len(live_prices) // 10)
-        clean = live_prices[trim:-trim] if len(live_prices) > 10 else live_prices
-        sample_count = len(clean)
-        p_min = round(clean[0], 0)
-        p_avg = round(statistics.median(clean), 0)
-        p_max = round(clean[-1], 0)
-        buy_min = round(max(10.0, p_avg * 0.35), 0)
-        buy_max = round(p_avg * 0.72, 0)
+def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResult:
+    ensure_db()
+    days = max(7, min(90, int(days)))
+    items = _extract_vinted_items_deep(product_query)
+    now_ts = int(time.time())
+    cutoff_ts = now_ts - (days * 86400)
+
+    # Filtra gli annunci nel periodo scelto; se troppo pochi, usa tutti quelli estratti
+    in_window = [it for it in items if it["created_ts"] >= cutoff_ts]
+    active_items = in_window if len(in_window) >= 6 else items
+
+    if len(active_items) >= 4:
+        prices = sorted(it["price"] for it in active_items)
+        trim = max(1, len(prices) // 10) if len(prices) >= 10 else 0
+        clean_prices = prices[trim:-trim] if trim > 0 else prices
+        sample_count = len(clean_prices)
+        p_min = round(clean_prices[0], 0)
+        p_avg = round(statistics.median(clean_prices), 0)
+        p_max = round(clean_prices[-1], 0)
+        buy_min = round(max(8.0, p_avg * 0.35), 0)
+        buy_max = round(p_avg * 0.70, 0)
         net_profit = round(max(5.0, p_avg - (buy_max * 0.90)), 0)
-        stats_context = (
-            f"DATI REALI ESTRATTI ORA DA {sample_count} ANNUNCI ATTIVI SU VINTED: "
-            f"Minimo={p_min}€, Mediana reale={p_avg}€, Massimo={p_max}€. "
-            f"DEVI usare ESATTAMENTE questi valori numerici: "
-            f"used_price_min={p_min}, used_price_avg={p_avg}, used_price_max={p_max}, "
-            f"recommended_buy_min={buy_min}, recommended_buy_max={buy_max}, expected_net_profit={net_profit}."
-        )
+        demand_items = [it for it in active_items if it["high_demand"]]
+        demand_ratio_pct = round((len(demand_items) / len(active_items)) * 100)
+        avg_favs = round(sum(it["favs"] for it in active_items) / len(active_items), 1)
     else:
-        stats_context = (
-            "Non è stato possibile leggere abbastanza annunci diretti da Vinted in questo momento: "
-            "calcola una stima realistica aggiornata al 2026 sul mercato usato italiano (Vinted/Subito/eBay) "
-            "impostando recommended_buy_min = 35% del prezzo medio e recommended_buy_max = 72% del prezzo medio."
+        raise HTTPException(
+            status_code=404,
+            detail="Vinted non ha restituito abbastanza annunci reali per questa parola chiave. Prova con un termine più breve e diretto (es. 'Nintendo Switch Lite' invece di una frase lunga).",
         )
 
-    prompt = f"""
-    Sei un analista del mercato usato per reseller su Vinted Italia.
-    Prodotto cercato: "{product_query}"
-    {stats_context}
+    # Costruisce serie temporale reale raggruppando gli annunci per giorno o blocco di giorni
+    bucket_days = 1 if days <= 14 else (3 if days <= 30 else 7)
+    num_buckets = max(4, days // bucket_days)
+    buckets = defaultdict(list)
 
-    Compila i campi JSON:
+    for it in active_items:
+        age_days = max(0, (now_ts - it["created_ts"]) // 86400)
+        b_idx = min(num_buckets - 1, age_days // bucket_days)
+        buckets[b_idx].append(it)
+
+    # Salva snapshot giornaliero su Supabase per arricchire lo storico reale nel tempo
+    q_norm = re.sub(r"\s+", " ", product_query.strip().lower())
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        with get_db() as conn, conn.cursor() as c:
+            c.execute(
+                """INSERT INTO market_snapshots (query_norm, snap_date, median_price, min_price, max_price, supply_count, demand_count)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (query_norm, snap_date) DO UPDATE SET
+                     median_price = EXCLUDED.median_price,
+                     min_price = EXCLUDED.min_price,
+                     max_price = EXCLUDED.max_price,
+                     supply_count = EXCLUDED.supply_count,
+                     demand_count = EXCLUDED.demand_count""",
+                (q_norm, today_str, p_avg, p_min, p_max, len(active_items), len(demand_items)),
+            )
+    except Exception:
+        pass
+
+    chart_labels = []
+    chart_median = []
+    chart_min = []
+    chart_supply = []
+    chart_demand = []
+
+    for b_idx in range(num_buckets - 1, -1, -1):
+        ts_label = now_ts - (b_idx * bucket_days * 86400)
+        lbl = datetime.fromtimestamp(ts_label, tz=timezone.utc).strftime("%d/%m")
+        b_list = buckets.get(b_idx, [])
+        chart_labels.append(lbl)
+        if b_list:
+            b_prices = sorted(x["price"] for x in b_list)
+            chart_median.append(round(statistics.median(b_prices), 1))
+            chart_min.append(round(b_prices[0], 1))
+            chart_supply.append(len(b_list))
+            chart_demand.append(sum(1 for x in b_list if x["high_demand"]))
+        else:
+            chart_median.append(None)
+            chart_min.append(None)
+            chart_supply.append(0)
+            chart_demand.append(0)
+
+    # L'AI interpreta SOLO i numeri reali appena estratti (non inventa prezzi)
+    ai_prompt = f"""
+    Sei un analista di mercato per reselling sull'usato (Vinted Italia).
+    Analizza questi DATI REALI appena estratti da Vinted per il prodotto "{product_query}" (finestra: ultimi {days} giorni):
+    - Campione reale analizzato: {sample_count} annunci
+    - Prezzo minimo reale: {p_min}€ | Mediana reale: {p_avg}€ | Massimo reale: {p_max}€
+    - Fascia acquisto target per fare profitto: {buy_min}€ - {buy_max}€ (margine netto stimato: +{net_profit}€)
+    - Indice domanda (annunci già venduti/riservati o con >=4 preferiti): {demand_ratio_pct}% (media {avg_favs} preferiti ad annuncio)
+    - Serie prezzi mediani nel periodo: {chart_median}
+    - Serie offerta (annunci usciti) vs domanda assorbita: {list(zip(chart_supply, chart_demand))}
+
+    Restituisci un'analisi concreta, sincera e basata solo sui numeri sopra:
     - 'product_name': nome preciso e pulito del prodotto.
-    - 'used_price_min', 'used_price_avg', 'used_price_max', 'recommended_buy_min', 'recommended_buy_max', 'expected_net_profit': coerenti con i dati sopra.
-    - 'suggested_queries': 2 query brevi e semplici da usare su Vinted (es. ["ram ddr4 32gb", "ddr4 32gb"]).
-    - 'suggested_excludes': parole da escludere per evitare rotti, scatole vuote o varianti inferiori (es. ["rotta", "solo scatola", "sodimm"]).
-    - 'market_notes': 2 righe pratiche su liquidità, velocità di rivendita e controlli da fare nelle foto.
+    - 'verdict_badge': una tra "OTTIMO PER RESELLING", "BUONO SOLO A PREZZO AFFARE", "MERCATO LENTO / RISCHIOSO".
+    - 'future_price_trend': una tra "IN RIALZO", "STABILE", "IN CALO".
+    - 'liquidity_analysis': 2-3 righe chiare su quanto gira questo prodotto su Vinted e in quale fascia di prezzo viene comprato subito.
+    - 'future_outlook': 3-4 righe strategiche che spiegano se nei prossimi 1-3 mesi verrà richiesto di più o di meno e se il prezzo può salire o scendere (considerando stagionalità, uscita nuovi modelli, reperibilità sul nuovo/usato e trend osservato).
+    - 'buying_checklist': 3 controlli rapidi da fare nelle foto prima di comprare.
+    - 'suggested_queries': 2 query brevi (max 2-3 parole) per il monitoraggio automatico.
+    - 'suggested_excludes': parole da escludere nel titolo (es. ["rotto", "solo scatola", "ricambi"]).
     """
-    res = _call_gemini_json(prompt, PriceCheckResult)
-    res.sample_count = sample_count
-    return res
+
+    ai_report = _call_gemini_json(ai_prompt, AIAnalystReport)
+
+    return PriceCheckResult(
+        product_name=ai_report.product_name,
+        used_price_min=p_min,
+        used_price_avg=p_avg,
+        used_price_max=p_max,
+        recommended_buy_min=buy_min,
+        recommended_buy_max=buy_max,
+        expected_net_profit=net_profit,
+        sample_count=sample_count,
+        demand_ratio_pct=demand_ratio_pct,
+        avg_favourites=avg_favs,
+        chart_labels=chart_labels,
+        chart_median_prices=chart_median,
+        chart_min_prices=chart_min,
+        chart_supply_counts=chart_supply,
+        chart_demand_counts=chart_demand,
+        verdict_badge=ai_report.verdict_badge,
+        future_price_trend=ai_report.future_price_trend,
+        liquidity_analysis=ai_report.liquidity_analysis,
+        future_outlook=ai_report.future_outlook,
+        buying_checklist=ai_report.buying_checklist,
+        suggested_queries=ai_report.suggested_queries,
+        suggested_excludes=ai_report.suggested_excludes,
+    )
 
 
 app = FastAPI(title="Vinted AI Scout")
@@ -444,8 +615,10 @@ async def api_price_check(req: PriceCheckRequest, request: Request):
     if len(q) < 2:
         raise HTTPException(status_code=400, detail="Inserisci il nome del prodotto da analizzare.")
     try:
-        res = await asyncio.to_thread(estimate_market_price, q)
+        res = await asyncio.to_thread(estimate_market_price, q, req.days)
         return res.model_dump()
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore analisi prezzi: {str(e)}")
 
@@ -626,6 +799,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Vinted AI Scout</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 <style>
   :root {
     --bg:#0b0f19; --card:#131a2a; --border:#1f293d; --accent:#007782; --accent-hover:#0095a3;
@@ -656,6 +830,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge-green { background:rgba(16,185,129,.15); color:var(--green); }
   .badge-gold { background:rgba(245,158,11,.15); color:var(--gold); }
   .badge-blue { background:rgba(14,165,233,.15); color:#38bdf8; }
+  .badge-red { background:rgba(239,68,68,.15); color:var(--red); }
   .search-item { padding:12px; background:#0b0f19; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; }
   .search-top { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
   .sugg-box { margin-top:10px; padding:11px 12px; border-radius:9px; background:rgba(245,158,11,.08); border:1px solid rgba(245,158,11,.35); font-size:0.83rem; }
@@ -666,10 +841,18 @@ HTML_PAGE = """<!DOCTYPE html>
   .nav-tab { background:#131a2a; color:var(--muted); border:1px solid var(--border); padding:9px 16px; border-radius:10px; font-weight:700; }
   .nav-tab.active { background:var(--accent); color:#fff; border-color:var(--accent-hover); }
 
-  .pc-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; margin:14px 0; }
-  .pc-box { background:#0b0f19; border:1px solid var(--border); border-radius:10px; padding:12px; }
-  .pc-box small { color:var(--muted); font-size:0.73rem; display:block; margin-bottom:4px; }
-  .pc-box strong { font-size:1.15rem; }
+  .pc-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(135px, 1fr)); gap:10px; margin:14px 0; }
+  .pc-box { background:#0b0f19; border:1px solid var(--border); border-radius:10px; padding:11px 12px; }
+  .pc-box small { color:var(--muted); font-size:0.72rem; display:block; margin-bottom:4px; }
+  .pc-box strong { font-size:1.12rem; }
+  .charts-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin:16px 0; }
+  .chart-card { background:#0b0f19; border:1px solid var(--border); border-radius:12px; padding:14px; }
+  .chart-card h4 { font-size:0.84rem; color:#cbd5e1; margin-bottom:10px; }
+  .chart-wrap { position:relative; height:220px; width:100%; }
+  .analyst-box { background:#0b0f19; border:1px solid rgba(0,149,163,.45); border-radius:12px; padding:15px; margin:14px 0; }
+  .analyst-box h4 { color:#38bdf8; margin-bottom:8px; font-size:0.95rem; }
+  .analyst-box p { font-size:0.87rem; color:#cbd5e1; line-height:1.52; margin-bottom:10px; }
+  @media (max-width:740px) { .charts-grid { grid-template-columns:1fr; } }
 
   .stats-bar { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:16px; }
   .stat-card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px 16px; }
@@ -743,7 +926,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="container">
     <div class="nav-tabs">
       <button id="tab-btn-scout" class="nav-tab active" onclick="switchTab('scout')">🏆 Scout & Tier List</button>
-      <button id="tab-btn-price" class="nav-tab" onclick="switchTab('price')">📊 Price Checker (Valuta Mercato)</button>
+      <button id="tab-btn-price" class="nav-tab" onclick="switchTab('price')">📊 Market Lab & Trend</button>
     </div>
 
     <!-- TAB 1: SCOUT -->
@@ -813,16 +996,21 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="tier-board" class="tier-board"></div>
     </div>
 
-    <!-- TAB 2: PRICE CHECKER -->
+    <!-- TAB 2: MARKET LAB & TREND -->
     <div id="tab-price" class="hidden">
       <div class="panel">
         <div class="panel-header">
-          <strong>📊 Price Checker & Calcolatore Margini</strong>
-          <span style="font-size:0.8rem; color:var(--muted);">Legge i prezzi reali su Vinted prima di impostare una ricerca</span>
+          <strong>📊 Analisi Mercato Vinted (Dati Reali + Trendline + Domanda)</strong>
+          <span style="font-size:0.8rem; color:var(--muted);">100% dati reali estratti dagli annunci Vinted</span>
         </div>
         <div class="row" style="align-items:stretch;">
-          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. RAM DDR4 32GB, Nintendo Switch Lite, Logitech G Pro X Superlight...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
-          <button id="pc-btn" onclick="runPriceCheck()">🔍 Valuta Prezzi</button>
+          <input id="pc-input" type="text" style="flex:1; margin-bottom:0;" placeholder="Scrivi il prodotto (es. Nintendo Switch Lite, Logitech G Pro X Superlight, RAM DDR4 32GB...)" onkeydown="if(event.key==='Enter') runPriceCheck()">
+          <select id="pc-days" style="width:auto; margin-bottom:0;" onchange="if(document.getElementById('pc-input').value.trim()) runPriceCheck()">
+            <option value="7">Ultimi 7 giorni</option>
+            <option value="30" selected>Ultimi 30 giorni</option>
+            <option value="90">Ultimi 90 giorni</option>
+          </select>
+          <button id="pc-btn" onclick="runPriceCheck()">🔍 Analizza Mercato</button>
         </div>
 
         <div id="pc-result" class="hidden" style="margin-top:18px; border-top:1px solid var(--border); padding-top:16px;">
@@ -830,13 +1018,15 @@ HTML_PAGE = """<!DOCTYPE html>
             <div class="row">
               <h3 id="pc-title" style="color:var(--accent-hover);"></h3>
               <span class="badge badge-blue" id="pc-source-badge"></span>
+              <span class="badge badge-gold" id="pc-verdict-badge"></span>
+              <span class="badge badge-green" id="pc-trend-badge"></span>
             </div>
             <span class="badge badge-green" id="pc-profit-badge"></span>
           </div>
 
           <div class="pc-grid">
             <div class="pc-box">
-              <small>📉 Minimo Usato</small>
+              <small>📉 Minimo Reale</small>
               <strong id="pc-min"></strong>
             </div>
             <div class="pc-box" style="border-color:var(--accent-hover);">
@@ -844,23 +1034,47 @@ HTML_PAGE = """<!DOCTYPE html>
               <strong id="pc-avg" style="color:#38bdf8;"></strong>
             </div>
             <div class="pc-box">
-              <small>📈 Massimo Usato</small>
+              <small>📈 Massimo Reale</small>
               <strong id="pc-max"></strong>
             </div>
             <div class="pc-box" style="border-color:var(--green);">
               <small>🎯 Budget Acquisto Bot</small>
               <strong id="pc-buy-range" style="color:var(--green);"></strong>
             </div>
+            <div class="pc-box">
+              <small>🔥 Indice Domanda</small>
+              <strong id="pc-demand" style="color:#fbbf24;"></strong>
+            </div>
           </div>
 
-          <p id="pc-notes" style="font-size:0.88rem; color:var(--muted); line-height:1.5; margin-bottom:12px;"></p>
+          <!-- GRAFICI TRENDLINE E ISTOGRAMMA DOMANDA -->
+          <div class="charts-grid">
+            <div class="chart-card">
+              <h4>📈 Trendline Prezzi Reali Vinted (€)</h4>
+              <div class="chart-wrap"><canvas id="priceTrendChart"></canvas></div>
+            </div>
+            <div class="chart-card">
+              <h4>📊 Istogramma Offerta vs Domanda Assorbita</h4>
+              <div class="chart-wrap"><canvas id="demandHistChart"></canvas></div>
+            </div>
+          </div>
+
+          <!-- ANALISI E PREVISIONE AI -->
+          <div class="analyst-box">
+            <h4>🤖 Quadro Generale & Previsione Mercato (AI su Dati Reali)</h4>
+            <p><b>Liquidità & Velocità di vendita:</b> <span id="pc-liquidity"></span></p>
+            <p><b>Previsione Domanda & Prezzo Futuro:</b> <span id="pc-outlook"></span></p>
+            <div style="font-size:0.83rem; color:#94a3b8; margin-top:8px;">
+              <b>Controlli consigliati:</b> <span id="pc-checklist" style="color:#e2e8f0;"></span>
+            </div>
+          </div>
 
           <div style="font-size:0.83rem; color:var(--muted); margin-bottom:14px;">
             <div><b>Query Vinted consigliate:</b> <span id="pc-queries" style="color:var(--text);"></span></div>
             <div style="margin-top:4px;"><b>Esclusioni consigliate:</b> <span id="pc-excludes" style="color:var(--text);"></span></div>
           </div>
 
-          <button onclick="applyPriceCheckToSearch()">➕ Crea Ricerca con questi Parametri</button>
+          <button onclick="applyPriceCheckToSearch()">➕ Crea Ricerca Automatica con questi Parametri</button>
         </div>
       </div>
     </div>
@@ -875,6 +1089,8 @@ HTML_PAGE = """<!DOCTYPE html>
 let allDeals = [];
 let allSearches = [];
 let lastPriceCheck = null;
+let priceChartInstance = null;
+let demandChartInstance = null;
 
 const TIERS = [
   { key: 'S', label: 'S', sub: 'TOP 10/10', test: d => d.match_score >= 10 },
@@ -957,34 +1173,116 @@ function renderTelegram(me) {
   }
 }
 
+function renderMarketCharts(data) {
+  if (priceChartInstance) priceChartInstance.destroy();
+  if (demandChartInstance) demandChartInstance.destroy();
+
+  const ctxPrice = document.getElementById('priceTrendChart').getContext('2d');
+  priceChartInstance = new Chart(ctxPrice, {
+    type: 'line',
+    data: {
+      labels: data.chart_labels,
+      datasets: [
+        {
+          label: 'Mediana Reale (€)',
+          data: data.chart_median_prices,
+          borderColor: '#38bdf8',
+          backgroundColor: 'rgba(56,189,248,0.15)',
+          borderWidth: 2.5,
+          tension: 0.3,
+          spanGaps: true,
+          fill: true,
+        },
+        {
+          label: 'Prezzo Minimo (€)',
+          data: data.chart_min_prices,
+          borderColor: '#10b981',
+          borderDash: [5, 4],
+          borderWidth: 2,
+          tension: 0.3,
+          spanGaps: true,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
+      scales: {
+        x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
+        y: { ticks: { color: '#94a3b8', font: { size: 10 }, callback: v => v + '€' }, grid: { color: '#1f293d' } },
+      },
+    },
+  });
+
+  const ctxDemand = document.getElementById('demandHistChart').getContext('2d');
+  demandChartInstance = new Chart(ctxDemand, {
+    type: 'bar',
+    data: {
+      labels: data.chart_labels,
+      datasets: [
+        {
+          label: 'Annunci Pubblicati (Offerta)',
+          data: data.chart_supply_counts,
+          backgroundColor: 'rgba(56,189,248,0.65)',
+          borderRadius: 4,
+        },
+        {
+          label: 'Venduti / Alta Richiesta',
+          data: data.chart_demand_counts,
+          backgroundColor: 'rgba(16,185,129,0.85)',
+          borderRadius: 4,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
+      scales: {
+        x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
+        y: { beginAtZero: true, ticks: { color: '#94a3b8', font: { size: 10 }, stepSize: 1 }, grid: { color: '#1f293d' } },
+      },
+    },
+  });
+}
+
 async function runPriceCheck() {
   const query = document.getElementById('pc-input').value.trim();
+  const days = parseInt(document.getElementById('pc-days').value) || 30;
   const btn = document.getElementById('pc-btn');
   const box = document.getElementById('pc-result');
   if (!query) return;
   btn.disabled = true;
-  btn.textContent = 'Lettura prezzi Vinted...';
+  btn.textContent = 'Estrazione dati reali Vinted...';
   try {
-    const data = await api('/api/price-check', { method:'POST', body: JSON.stringify({query}) });
+    const data = await api('/api/price-check', { method:'POST', body: JSON.stringify({query, days}) });
     lastPriceCheck = data;
     document.getElementById('pc-title').textContent = data.product_name;
-    document.getElementById('pc-source-badge').textContent = data.sample_count > 0
-      ? `📡 Basato su ${data.sample_count} annunci Vinted live`
-      : '🤖 Stima AI';
-    document.getElementById('pc-profit-badge').textContent = `Margine stimato: +${data.expected_net_profit}€`;
+    document.getElementById('pc-source-badge').textContent = `📡 ${data.sample_count} annunci reali (${days}g)`;
+    document.getElementById('pc-verdict-badge').textContent = data.verdict_badge;
+    document.getElementById('pc-trend-badge').textContent = `Trend: ${data.future_price_trend}`;
+    document.getElementById('pc-profit-badge').textContent = `Margine netto: +${data.expected_net_profit}€`;
+
     document.getElementById('pc-min').textContent = `${data.used_price_min}€`;
     document.getElementById('pc-avg').textContent = `${data.used_price_avg}€`;
     document.getElementById('pc-max').textContent = `${data.used_price_max}€`;
     document.getElementById('pc-buy-range').textContent = `${data.recommended_buy_min}€ - ${data.recommended_buy_max}€`;
-    document.getElementById('pc-notes').textContent = data.market_notes;
+    document.getElementById('pc-demand').textContent = `${data.demand_ratio_pct}% (★ ${data.avg_favourites})`;
+
+    document.getElementById('pc-liquidity').textContent = data.liquidity_analysis;
+    document.getElementById('pc-outlook').textContent = data.future_outlook;
+    document.getElementById('pc-checklist').textContent = (data.buying_checklist || []).join(' · ');
     document.getElementById('pc-queries').textContent = (data.suggested_queries || []).join(', ');
     document.getElementById('pc-excludes').textContent = (data.suggested_excludes || []).join(', ');
+
     box.classList.remove('hidden');
+    renderMarketCharts(data);
   } catch (e) {
     alert('Errore: ' + e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = '🔍 Valuta Prezzi';
+    btn.textContent = '🔍 Analizza Mercato';
   }
 }
 
