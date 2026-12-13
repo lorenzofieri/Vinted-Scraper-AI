@@ -291,7 +291,6 @@ def _call_nvidia_json(prompt: str, schema_cls):
             )
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"].strip()
-            # Rimuove eventuali tag <think>...</think> o blocchi ```json
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             m = re.search(r"\{.*\}", content, flags=re.DOTALL)
             if m:
@@ -336,7 +335,7 @@ def _extract_vinted_prices(query: str) -> List[float]:
     prices = []
     for order in ("relevance", "newest_first"):
         try:
-            resp = session.get("[https://www.vinted.it/catalog](https://www.vinted.it/catalog)", params={"search_text": query, "order": order}, timeout=8)
+            resp = session.get("https://www.vinted.it/catalog", params={"search_text": query, "order": order}, timeout=8)
             if resp.status_code != 200:
                 continue
             unescaped = resp.text.replace('\\"', '"')
@@ -465,7 +464,7 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
         trend_min = [float(r[2]) for r in hist_rows]
     else:
         trend_is_historical = False
-        trend_labels = ["Minimo", "25° Perc. (Affare)", "Mediana Mercato", "75° Perc.", "Massimo"]
+        trend_labels = ["Minimo", "25° Perc.", "Mediana", "75° Perc.", "Massimo"]
         trend_median = [p_min, p25, p_avg, p75, p_max]
         trend_min = [buy_min, buy_max, buy_max, buy_max, buy_max]
 
@@ -592,7 +591,7 @@ async def api_me(request: Request):
             c.execute("UPDATE users SET telegram_link_code = %s WHERE id = %s", (code, user["id"]))
         user["telegram_link_code"] = code
     bot_link = (
-        f"[https://t.me/](https://t.me/){TELEGRAM_BOT_USERNAME}?start={user['telegram_link_code']}"
+        f"https://t.me/{TELEGRAM_BOT_USERNAME}?start={user['telegram_link_code']}"
         if TELEGRAM_BOT_USERNAME and user["telegram_link_code"]
         else None
     )
@@ -621,7 +620,7 @@ async def api_telegram_webhook(request: Request):
     if not chat_id or not text:
         return {"ok": True}
 
-    api_url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage"
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
         if len(parts) == 2:
@@ -840,7 +839,6 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Vinted AI Scout</title>
-<script src="[https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js](https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js)"></script>
 <style>
   :root {
     --bg:#0b0f19; --card:#131a2a; --border:#1f293d; --accent:#007782; --accent-hover:#0095a3;
@@ -1090,11 +1088,11 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="charts-grid">
             <div class="chart-card">
               <h4>📊 Istogramma Fasce di Prezzo (Verde = Zona Affare)</h4>
-              <div class="chart-wrap"><canvas id="demandHistChart"></canvas></div>
+              <div class="chart-wrap" id="hist-chart-wrap"></div>
             </div>
             <div class="chart-card">
               <h4 id="trend-chart-title">📈 Curva Prezzi & Soglia Acquisto (€)</h4>
-              <div class="chart-wrap"><canvas id="priceTrendChart"></canvas></div>
+              <div class="chart-wrap" id="trend-chart-wrap"></div>
             </div>
           </div>
 
@@ -1127,8 +1125,6 @@ HTML_PAGE = """<!DOCTYPE html>
 let allDeals = [];
 let allSearches = [];
 let lastPriceCheck = null;
-let priceChartInstance = null;
-let demandChartInstance = null;
 
 const TIERS = [
   { key: 'S', label: 'S', sub: 'TOP 10/10', test: d => d.match_score >= 10 },
@@ -1212,72 +1208,79 @@ function renderTelegram(me) {
 }
 
 function renderMarketCharts(data) {
-  if (priceChartInstance) priceChartInstance.destroy();
-  if (demandChartInstance) demandChartInstance.destroy();
+  const histWrap = document.getElementById('hist-chart-wrap');
+  const trendWrap = document.getElementById('trend-chart-wrap');
 
-  const barColors = data.hist_is_bargain.map(ok => ok ? 'rgba(16,185,129,0.85)' : 'rgba(56,189,248,0.65)');
-  const ctxHist = document.getElementById('demandHistChart').getContext('2d');
-  demandChartInstance = new Chart(ctxHist, {
-    type: 'bar',
-    data: {
-      labels: data.hist_labels,
-      datasets: [{
-        label: 'Numero Annunci Reali',
-        data: data.hist_counts,
-        backgroundColor: barColors,
-        borderRadius: 6,
-      }],
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
-        y: { beginAtZero: true, ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
-      },
-    },
-  });
+  const counts = data.hist_counts || [];
+  const labels = data.hist_labels || [];
+  const bargains = data.hist_is_bargain || [];
+  const maxC = Math.max(1, ...counts);
+  const w = 440, h = 210, padL = 26, padB = 34, padT = 20, padR = 12;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const stepW = plotW / Math.max(1, counts.length);
+  const barW = Math.min(44, stepW * 0.64);
+
+  let barsSvg = '';
+  for (let i = 0; i < counts.length; i++) {
+    const val = counts[i];
+    const barH = (val / maxC) * plotH;
+    const x = padL + i * stepW + (stepW - barW) / 2;
+    const y = padT + (plotH - barH);
+    const fill = bargains[i] ? '#10b981' : '#38bdf8';
+    barsSvg += `
+      <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, barH).toFixed(1)}" rx="5" fill="${fill}" opacity="0.9"/>
+      <text x="${(x + barW / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" fill="#f1f5f9" font-size="11" font-weight="700">${val}</text>
+      <text x="${(x + barW / 2).toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">${labels[i] || ''}</text>
+    `;
+  }
+  histWrap.innerHTML = `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:100%;overflow:visible;">
+      <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#1f293d" stroke-width="1.5"/>
+      <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#1f293d" stroke-width="1.5"/>
+      ${barsSvg}
+    </svg>`;
 
   document.getElementById('trend-chart-title').textContent = data.trend_is_historical
     ? '📈 Trendline Storica Prezzi (€)'
     : '📈 Curva Percentili Mercato vs Tetto Acquisto (€)';
 
-  const ctxPrice = document.getElementById('priceTrendChart').getContext('2d');
-  priceChartInstance = new Chart(ctxPrice, {
-    type: 'line',
-    data: {
-      labels: data.trend_labels,
-      datasets: [
-        {
-          label: data.trend_is_historical ? 'Mediana (€)' : 'Curva Prezzi Reali (€)',
-          data: data.trend_median,
-          borderColor: '#38bdf8',
-          backgroundColor: 'rgba(56,189,248,0.16)',
-          borderWidth: 2.5,
-          tension: 0.32,
-          fill: true,
-        },
-        {
-          label: data.trend_is_historical ? 'Minimo (€)' : 'Tetto Acquisto Bot (€)',
-          data: data.trend_min,
-          borderColor: '#10b981',
-          borderDash: [5, 4],
-          borderWidth: 2,
-          tension: 0.2,
-        },
-      ],
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
-      scales: {
-        x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: '#1f293d' } },
-        y: { ticks: { color: '#94a3b8', font: { size: 10 }, callback: v => v + '€' }, grid: { color: '#1f293d' } },
-      },
-    },
+  const tLabels = data.trend_labels || [];
+  const tMed = data.trend_median || [];
+  const tMin = data.trend_min || [];
+  const allVals = [...tMed, ...tMin].filter(v => v != null);
+  const minV = Math.max(0, Math.min(...allVals) * 0.85);
+  const maxV = Math.max(10, Math.max(...allVals) * 1.12);
+  const spanV = Math.max(1, maxV - minV);
+
+  const getX = i => padL + (tLabels.length <= 1 ? plotW / 2 : (i / (tLabels.length - 1)) * plotW);
+  const getY = v => padT + plotH - ((v - minV) / spanV) * plotH;
+
+  const medPts = tMed.map((v, i) => `${getX(i).toFixed(1)},${getY(v).toFixed(1)}`).join(' ');
+  const minPts = tMin.map((v, i) => `${getX(i).toFixed(1)},${getY(v).toFixed(1)}`).join(' ');
+  const areaPts = `${getX(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${medPts} ${getX(tMed.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+
+  let dotsSvg = '';
+  tMed.forEach((v, i) => {
+    const cx = getX(i).toFixed(1);
+    const cy = getY(v).toFixed(1);
+    dotsSvg += `
+      <circle cx="${cx}" cy="${cy}" r="4.5" fill="#38bdf8" stroke="#0b0f19" stroke-width="1.5"/>
+      <text x="${cx}" y="${(getY(v) - 9).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="700">${Math.round(v)}€</text>
+      <text x="${cx}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${tLabels[i] || ''}</text>
+    `;
   });
+
+  const buyLineY = tMin.length ? getY(tMin[tMin.length - 1]).toFixed(1) : 0;
+  trendWrap.innerHTML = `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:100%;overflow:visible;">
+      <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#1f293d" stroke-width="1.5"/>
+      <polygon points="${areaPts}" fill="rgba(56,189,248,0.14)"/>
+      <polyline fill="none" stroke="#10b981" stroke-width="2" stroke-dasharray="5,4" points="${minPts}"/>
+      <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${medPts}"/>
+      ${!data.trend_is_historical && tMin.length ? `<text x="${w - padR}" y="${buyLineY - 5}" text-anchor="end" fill="#10b981" font-size="9.5" font-weight="700">Tetto Affare: ${Math.round(tMin[tMin.length - 1])}€</text>` : ''}
+      ${dotsSvg}
+    </svg>`;
 }
 
 async function runPriceCheck() {
