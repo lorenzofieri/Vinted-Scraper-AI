@@ -270,11 +270,13 @@ def get_current_user(request: Request) -> dict:
 def _call_nvidia_json(prompt: str, schema_cls):
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY non configurata")
-    schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
+    # Passa un esempio concreto delle chiavi richieste invece dello schema JSON Schema verboso
+    example_fields = {k: v.annotation.__name__ if hasattr(v.annotation, "__name__") else str(v.annotation) for k, v in schema_cls.model_fields.items()}
     full_prompt = (
         f"{prompt}\n\n"
-        f"Rispondi ESCLUSIVAMENTE con un oggetto JSON valido (nessun markdown, nessun testo extra) "
-        f"che rispetti esattamente questo schema:\n{schema_hint}"
+        f"Rispondi SOLO con un oggetto JSON completo e valido su una riga o formattato, "
+        f"con queste esatte chiavi: {json.dumps(example_fields, ensure_ascii=False)}. "
+        f"Nessun testo prima o dopo il JSON."
     )
     last_err = None
     for model_name in NVIDIA_TEXT_MODELS:
@@ -287,23 +289,25 @@ def _call_nvidia_json(prompt: str, schema_cls):
                 },
                 json={
                     "model": model_name,
-                    "messages": [{"role": "user", "content": full_prompt}],
-                    "temperature": 0.25,
-                    "max_tokens": 2500,
+                    "messages": [
+                        {"role": "system", "content": "Sei un assistente che risponde esclusivamente in formato JSON valido senza thinking né markdown."},
+                        {"role": "user", "content": full_prompt},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.2,
+                    "max_tokens": 4096,
                 },
-                timeout=28,
+                timeout=30,
             )
             resp.raise_for_status()
             msg = resp.json()["choices"][0]["message"]
-            raw_content = msg.get("content") or msg.get("reasoning_content") or ""
-            content = raw_content.strip()
-            if not content:
-                raise ValueError(f"Risposta vuota da {model_name}")
+            content = (msg.get("content") or "").strip()
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             m = re.search(r"\{.*\}", content, flags=re.DOTALL)
-            if m:
-                content = m.group(0)
-            return schema_cls.model_validate_json(content)
+            if not m:
+                raise ValueError(f"Nessun JSON completo da {model_name}")
+            json_str = m.group(0)
+            return schema_cls.model_validate_json(json_str)
         except Exception as e:
             last_err = e
             continue
@@ -331,6 +335,52 @@ def _call_ai_json(prompt: str, schema_cls):
     if NVIDIA_API_KEY:
         return _call_nvidia_json(prompt, schema_cls)
     raise last_err or RuntimeError("Nessuna chiave AI configurata")
+
+
+def _fallback_parse_search_config(user_prompt: str) -> SearchConfig:
+    """Paracadute deterministico se entrambi i provider AI hanno problemi momentanei."""
+    low = user_prompt.lower()
+    nums = [float(x) for x in re.findall(r"\b(\d{1,4})\b", low)]
+    p_min = nums[0] if len(nums) >= 1 else 15.0
+    p_max = nums[1] if len(nums) >= 2 else max(p_min + 30.0, 100.0)
+    if p_min > p_max:
+        p_min, p_max = p_max, p_min
+
+    # Rimuove parti di prezzo ed esclusioni per isolare il nome prodotto
+    clean = re.sub(r"\b(tra|da|a|euro|€|funzionante|condizioni|ottime|buone|console|gioco)\b", " ", low)
+    clean = re.sub(r"\b\d{1,4}\b", " ", clean)
+    clean = re.sub(r"escludi.*$", "", clean)
+    words = [w for w in re.findall(r"[a-zA-Z0-9]+", clean) if len(w) >= 2]
+    base_q = " ".join(words[:3]) if words else user_prompt[:30].strip()
+
+    return SearchConfig(
+        title=base_q.title(),
+        search_queries=[base_q],
+        price_min=p_min,
+        price_max=p_max,
+        estimated_market_avg=round(p_max * 1.35, 0),
+        exclude_keywords=["rotto", "rotta", "ricambi", "solo scatola", "non funzionante"],
+        vision_checklist=["Schermo integro e acceso", "Tasti e scocca in buone condizioni", "Accessori/caricatore presenti"],
+    )
+
+
+def build_search_config(user_prompt: str) -> SearchConfig:
+    prompt = f"""
+    Trasforma questa richiesta utente di ricerca usato su Vinted in una configurazione operativa strutturata.
+    REGOLE:
+- 'title': titolo breve e chiaro (es. 'Nintendo 3DS').
+- 'search_queries': max 2 query generiche e semplici (es. ['nintendo 3ds']).
+- 'exclude_keywords': varianti sbagliate o fuori target da escludere nel titolo (es. ['rotto', 'rotta', 'ricambi', 'solo scatola', 'custodia']).
+- 'price_min': numero intero minimo (se non indicato imposta 15).
+- 'price_max': numero intero massimo (se non indicato imposta circa il 70% del valore usato).
+- 'estimated_market_avg': prezzo medio realistico di rivendita sull'usato in Italia per questo bene funzionante.
+- 'vision_checklist': lista di 3 controlli visivi da fare sulle foto.
+    Richiesta utente: "{user_prompt}"
+    """
+    try:
+        return _call_ai_json(prompt, SearchConfig)
+    except Exception:
+        return _fallback_parse_search_config(user_prompt)
 
 
 def _extract_vinted_prices(query: str) -> List[float]:
@@ -368,20 +418,6 @@ def _load_db_fallback_prices(query: str) -> List[float]:
             return [float(r[0]) for r in c.fetchall()[:120]]
     except Exception:
         return []
-
-
-def build_search_config(user_prompt: str) -> SearchConfig:
-    prompt = f"""
-    Trasforma questa richiesta utente di ricerca usato su Vinted in una configurazione operativa strutturata.
-    REGOLE:
-- 'search_queries': max 2 query generiche e semplici (es. 'ram ddr4 32gb').
-- 'exclude_keywords': varianti sbagliate o fuori target da escludere nel titolo (es. 'sodimm', 'so-dimm', 'portatile', 'laptop', 'pc', 'solo scatola', 'rotta').
-- 'price_min': se non indicato imposta un minimo ragionevole (es. 15).
-- 'price_max': se non indicato imposta un tetto coerente per fare margine (circa il 65-75% del valore usato).
-- 'estimated_market_avg': stima realistica del prezzo medio di rivendita sull'usato in Italia (Vinted/Subito/eBay) per questo esatto bene funzionante.
-    Richiesta utente: "{user_prompt}"
-    """
-    return _call_ai_json(prompt, SearchConfig)
 
 
 def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResult:
@@ -491,9 +527,9 @@ def estimate_market_price(product_query: str, days: int = 30) -> PriceCheckResul
     - 'future_price_trend': una tra "IN RIALZO", "STABILE", "IN CALO".
     - 'liquidity_analysis': 2-3 righe chiare su quanto gira questo prodotto su Vinted e in quale fascia di prezzo viene comprato subito.
     - 'future_outlook': 3-4 righe strategiche che spiegano se nei prossimi 1-3 mesi verrà richiesto di più o di meno e se il prezzo può salire o scendere.
-    - 'buying_checklist': 3 controlli rapidi da fare nelle foto prima di comprare.
-    - 'suggested_queries': 2 query brevi (max 2-3 parole) per il monitoraggio automatico.
-    - 'suggested_excludes': parole da escludere nel titolo (es. ["rotto", "solo scatola", "ricambi"]).
+    - 'buying_checklist': lista di 3 controlli rapidi da fare nelle foto prima di comprare.
+    - 'suggested_queries': lista di 2 query brevi (max 2-3 parole) per il monitoraggio automatico.
+    - 'suggested_excludes': lista di parole da escludere nel titolo (es. ["rotto", "solo scatola", "ricambi"]).
     """
 
     try:
@@ -753,8 +789,6 @@ async def api_searches(request: Request):
 @app.post("/api/searches")
 async def api_create_search(req: NewSearchRequest, request: Request):
     user = get_current_user(request)
-    if not ai_client and not NVIDIA_API_KEY:
-        raise HTTPException(status_code=500, detail="Chiave AI mancante su Vercel.")
     try:
         config = await asyncio.to_thread(build_search_config, req.prompt)
     except Exception as e:
