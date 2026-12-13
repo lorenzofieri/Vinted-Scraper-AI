@@ -28,6 +28,9 @@ MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 NVIDIA_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 NVIDIA_TEXT_MODEL = "meta/llama-3.3-70b-instruct"
 
+# Circuit breaker: appena Gemini va in 429, resta saltato per tutto il resto della scansione
+GEMINI_EXHAUSTED = False
+
 
 class DealEvaluation(BaseModel):
     is_valid_match: bool
@@ -114,30 +117,35 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
 
 
 def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_bytes_list: List[bytes] = None):
+    global GEMINI_EXHAUSTED
     image_bytes_list = image_bytes_list or []
     last_err = None
-    for model_name in MODELS_PRIORITY:
-        try:
-            response = ai_client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema_cls,
-                    temperature=0.2,
-                ),
-            )
-            return schema_cls.model_validate_json(response.text)
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "404")):
-                continue
-            raise
+
+    if not GEMINI_EXHAUSTED:
+        for model_name in MODELS_PRIORITY:
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=schema_cls,
+                        temperature=0.2,
+                    ),
+                )
+                return schema_cls.model_validate_json(response.text)
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED")):
+                    GEMINI_EXHAUSTED = True
+                    print("    ⚡ Quota Gemini esaurita: blocco Gemini per tutto il resto del run e passo fisso su NVIDIA NIM.")
+                    break
+                if any(k in err_str for k in ("503", "UNAVAILABLE", "404")):
+                    continue
+                raise
 
     if NVIDIA_API_KEY:
-        used_model = NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL
-        print(f"    🔄 Gemini in pausa/quota -> fallback su NVIDIA NIM ({used_model})")
         return call_nvidia_multimodal_json(prompt_text, image_bytes_list, schema_cls)
 
     raise last_err
@@ -334,10 +342,11 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
     - Prezzo medio di rivendita stimato sul mercato usato: {market_avg}€
 
     REGOLE RIGIDE DI VALUTAZIONE:
-    1. Se l'oggetto è rotto, non funzionante, per ricambi, solo scatola o un accessorio/variante diversa da quanto richiesto, imposta 'is_valid_match': false e 'match_score': 1.
-    2. Calcola 'recommended_offer': su Vinted l'offerta minima consentita dal sistema è il 60% del prezzo richiesto (cioè >= {min_vinted_offer}€). Non proporre mai un'offerta inferiore a {min_vinted_offer}€ e non superare il prezzo richiesto.
-    3. Calcola 'net_margin': 'estimated_resale' meno 'recommended_offer' (considera 0€ di commissioni per chi vende su Vinted).
-    4. Scrivi 'negotiation_message': messaggio breve, educato e diretto in italiano per chiedere lo sconto a 'recommended_offer'€.
+    1. 'match_score': numero intero STRICTAMENTE da 1 a 10 (NON usare scala 1-100! Es. 9 = affare top, 5 = mediocre, 1 = scarto).
+    2. Se l'oggetto è rotto, non funzionante, per ricambi, solo scatola o un accessorio/variante diversa da quanto richiesto, imposta 'is_valid_match': false e 'match_score': 1.
+    3. Calcola 'recommended_offer': su Vinted l'offerta minima consentita dal sistema è il 60% del prezzo richiesto (cioè >= {min_vinted_offer}€). Non proporre mai un'offerta inferiore a {min_vinted_offer}€ e non superare il prezzo richiesto.
+    4. Calcola 'net_margin': 'estimated_resale' meno 'recommended_offer' (considera 0€ di commissioni per chi vende su Vinted).
+    5. Scrivi 'negotiation_message': messaggio breve, educato e diretto in italiano per chiedere lo sconto a 'recommended_offer'€.
     """
 
     contents = [prompt]
@@ -349,7 +358,13 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
 
     try:
-        return call_ai_with_fallback(contents, DealEvaluation, prompt_text=prompt, image_bytes_list=img_bytes_list)
+        ev = call_ai_with_fallback(contents, DealEvaluation, prompt_text=prompt, image_bytes_list=img_bytes_list)
+        # Normalizza se il modello restituisce comunque 10-100 invece di 1-10
+        if ev.match_score > 10:
+            ev.match_score = max(1, min(10, round(ev.match_score / 10)))
+        else:
+            ev.match_score = max(1, min(10, ev.match_score))
+        return ev
     except Exception as e:
         print(f"  ⚠️ Errore valutazione AI su {item['id']}: {e}")
         return None
