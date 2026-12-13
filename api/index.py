@@ -18,16 +18,20 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "").strip()
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME", "") or "VintedScraperAIbot").strip().lstrip("@")
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+NVIDIA_API_KEY = (os.environ.get("NVIDIA_API_KEY") or "").strip()
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME") or "VintedScraperAIbot").strip().lstrip("@")
 SECRET_KEY = os.environ["SECRET_KEY"].strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-NVIDIA_TEXT_MODELS = ["nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-super-vl-120b-a12b"]
+NVIDIA_TEXT_MODELS = [
+    "meta/llama-3.3-70b-instruct",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+]
 
 
 def get_db():
@@ -285,12 +289,16 @@ def _call_nvidia_json(prompt: str, schema_cls):
                     "model": model_name,
                     "messages": [{"role": "user", "content": full_prompt}],
                     "temperature": 0.25,
-                    "max_tokens": 1200,
+                    "max_tokens": 2500,
                 },
-                timeout=25,
+                timeout=28,
             )
             resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"].strip()
+            msg = resp.json()["choices"][0]["message"]
+            raw_content = msg.get("content") or msg.get("reasoning_content") or ""
+            content = raw_content.strip()
+            if not content:
+                raise ValueError(f"Risposta vuota da {model_name}")
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             m = re.search(r"\{.*\}", content, flags=re.DOTALL)
             if m:
@@ -616,7 +624,7 @@ async def api_telegram_webhook(request: Request):
     data = await request.json()
     message = data.get("message", {})
     chat_id = message.get("chat", {}).get("id")
-    text = message.get("text", "").strip()
+    text = (message.get("text") or "").strip()
     if not chat_id or not text:
         return {"ok": True}
 
