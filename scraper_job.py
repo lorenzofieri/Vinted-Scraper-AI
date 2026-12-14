@@ -26,8 +26,16 @@ APP_URL = (os.environ.get("APP_URL") or "https://vinted-scraper-ai.vercel.app").
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-NVIDIA_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-NVIDIA_TEXT_MODEL = "meta/llama-3.3-70b-instruct"
+
+# I 3 modelli attivi come Free Endpoint su build.nvidia.com
+NVIDIA_VISION_MODELS = [
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+]
+NVIDIA_TEXT_MODELS = [
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+]
 
 # Circuit breaker: appena Gemini va in 429, resta saltato per tutto il resto della scansione
 GEMINI_EXHAUSTED = False
@@ -74,6 +82,34 @@ def _extract_json_block(text: str) -> str:
     return m.group(0) if m else text
 
 
+def _post_nvidia_chat(model_name: str, user_content, use_json_format: bool = False) -> str:
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": "Rispondi esclusivamente con un oggetto JSON valido senza markdown né testo extra."},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 2048,
+    }
+    if use_json_format:
+        payload["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {NVIDIA_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=22,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code} ({model_name}): {resp.text[:180]}")
+    msg = resp.json()["choices"][0]["message"]
+    return (msg.get("content") or "").strip()
+
+
 def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], schema_cls):
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY non configurata")
@@ -86,38 +122,32 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
         f"Rispondi SOLO con un oggetto JSON completo e valido con queste esatte chiavi: "
         f"{json.dumps(example_fields, ensure_ascii=False)}. Nessun testo prima o dopo il JSON."
     )
-    model_name = NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL
-    content_parts = [{"type": "text", "text": full_prompt}]
-    # Max 1 foto su NVIDIA Vision per mantenere le risposte veloci (~2-3s) ed evitare timeout
-    for img_b in image_bytes_list[:1]:
-        b64 = base64.b64encode(img_b).decode("utf-8")
-        content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
-    payload = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": "Rispondi esclusivamente in formato JSON valido senza markdown né thinking."},
-            {"role": "user", "content": content_parts if image_bytes_list else full_prompt},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 2048,
-    }
-    if not image_bytes_list:
-        payload["response_format"] = {"type": "json_object"}
+    last_err = None
 
-    resp = requests.post(
-        "https://integrate.api.nvidia.com/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {NVIDIA_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=20,
-    )
-    resp.raise_for_status()
-    msg = resp.json()["choices"][0]["message"]
-    raw_text = (msg.get("content") or "").strip()
-    return schema_cls.model_validate_json(_extract_json_block(raw_text))
+    # 1. Se ci sono immagini, prova prima i modelli Vision
+    if image_bytes_list:
+        content_parts = [{"type": "text", "text": full_prompt}]
+        for img_b in image_bytes_list[:1]:
+            b64 = base64.b64encode(img_b).decode("utf-8")
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+
+        for v_model in NVIDIA_VISION_MODELS:
+            try:
+                raw_text = _post_nvidia_chat(v_model, content_parts, use_json_format=False)
+                return schema_cls.model_validate_json(_extract_json_block(raw_text))
+            except Exception as e:
+                last_err = e
+
+    # 2. Fallback testo puro sui modelli Free Endpoint (se solo testo o se vision ha dato 410/errore)
+    for t_model in NVIDIA_TEXT_MODELS:
+        try:
+            raw_text = _post_nvidia_chat(t_model, full_prompt, use_json_format=False)
+            return schema_cls.model_validate_json(_extract_json_block(raw_text))
+        except Exception as e:
+            last_err = e
+
+    raise last_err
 
 
 def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_bytes_list: List[bytes] = None):
@@ -355,7 +385,6 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
 
     contents = [prompt]
     img_bytes_list = []
-    # Se Gemini è già esaurito scarichiamo solo la foto principale per velocizzare NVIDIA NIM
     max_imgs = 1 if GEMINI_EXHAUSTED else 2
     for photo_url in item.get("photos", [])[:max_imgs]:
         img_bytes = download_and_compress_image(photo_url)
