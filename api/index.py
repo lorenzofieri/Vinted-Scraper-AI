@@ -24,13 +24,14 @@ DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 TELEGRAM_BOT_USERNAME = (os.environ.get("TELEGRAM_BOT_USERNAME") or "VintedScraperAIbot").strip().lstrip("@")
 SECRET_KEY = os.environ["SECRET_KEY"].strip()
+ADMIN_EMAIL = (os.environ.get("ADMIN_EMAIL") or "").strip().lower()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 NVIDIA_TEXT_MODELS = [
-    "meta/llama-3.3-70b-instruct",
-    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-bolt-e4b",
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
 ]
 
 
@@ -107,6 +108,7 @@ def init_db():
                 UNIQUE(query_norm, snap_date)
             )
         """)
+        c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_ts BIGINT DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS buy_price REAL DEFAULT NULL")
         c.execute("ALTER TABLE deals ADD COLUMN IF NOT EXISTS sold_price REAL DEFAULT NULL")
@@ -242,6 +244,12 @@ class DealTrackRequest(BaseModel):
     sold_price: Optional[float] = None
 
 
+def is_user_admin(user: dict) -> bool:
+    if ADMIN_EMAIL:
+        return user["email"].lower() == ADMIN_EMAIL
+    return user["id"] == 1
+
+
 def get_current_user(request: Request) -> dict:
     ensure_db()
     token = request.cookies.get("session_token")
@@ -249,14 +257,16 @@ def get_current_user(request: Request) -> dict:
     if not user_id:
         raise HTTPException(status_code=401, detail="Non autenticato")
 
+    now_ts = int(time.time())
     with get_db() as conn, conn.cursor() as c:
         c.execute(
             "SELECT id, email, telegram_chat_id, telegram_enabled, telegram_link_code FROM users WHERE id = %s",
             (user_id,),
         )
         row = c.fetchone()
-    if not row:
-        raise HTTPException(status_code=401, detail="Utente non trovato")
+        if not row:
+            raise HTTPException(status_code=401, detail="Utente non trovato")
+        c.execute("UPDATE users SET last_seen_ts = %s WHERE id = %s", (now_ts, user_id))
 
     return {
         "id": row[0],
@@ -270,13 +280,14 @@ def get_current_user(request: Request) -> dict:
 def _call_nvidia_json(prompt: str, schema_cls):
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY non configurata")
-    # Passa un esempio concreto delle chiavi richieste invece dello schema JSON Schema verboso
-    example_fields = {k: v.annotation.__name__ if hasattr(v.annotation, "__name__") else str(v.annotation) for k, v in schema_cls.model_fields.items()}
+    example_fields = {
+        k: v.annotation.__name__ if hasattr(v.annotation, "__name__") else str(v.annotation)
+        for k, v in schema_cls.model_fields.items()
+    }
     full_prompt = (
         f"{prompt}\n\n"
-        f"Rispondi SOLO con un oggetto JSON completo e valido su una riga o formattato, "
-        f"con queste esatte chiavi: {json.dumps(example_fields, ensure_ascii=False)}. "
-        f"Nessun testo prima o dopo il JSON."
+        f"Rispondi SOLO con un oggetto JSON completo e valido con queste esatte chiavi: "
+        f"{json.dumps(example_fields, ensure_ascii=False)}. Nessun testo prima o dopo il JSON."
     )
     last_err = None
     for model_name in NVIDIA_TEXT_MODELS:
@@ -290,14 +301,13 @@ def _call_nvidia_json(prompt: str, schema_cls):
                 json={
                     "model": model_name,
                     "messages": [
-                        {"role": "system", "content": "Sei un assistente che risponde esclusivamente in formato JSON valido senza thinking né markdown."},
+                        {"role": "system", "content": "Rispondi esclusivamente con un oggetto JSON valido senza markdown né thinking."},
                         {"role": "user", "content": full_prompt},
                     ],
-                    "response_format": {"type": "json_object"},
                     "temperature": 0.2,
-                    "max_tokens": 4096,
+                    "max_tokens": 2048,
                 },
-                timeout=30,
+                timeout=25,
             )
             resp.raise_for_status()
             msg = resp.json()["choices"][0]["message"]
@@ -306,8 +316,7 @@ def _call_nvidia_json(prompt: str, schema_cls):
             m = re.search(r"\{.*\}", content, flags=re.DOTALL)
             if not m:
                 raise ValueError(f"Nessun JSON completo da {model_name}")
-            json_str = m.group(0)
-            return schema_cls.model_validate_json(json_str)
+            return schema_cls.model_validate_json(m.group(0))
         except Exception as e:
             last_err = e
             continue
@@ -338,7 +347,6 @@ def _call_ai_json(prompt: str, schema_cls):
 
 
 def _fallback_parse_search_config(user_prompt: str) -> SearchConfig:
-    """Paracadute deterministico se entrambi i provider AI hanno problemi momentanei."""
     low = user_prompt.lower()
     nums = [float(x) for x in re.findall(r"\b(\d{1,4})\b", low)]
     p_min = nums[0] if len(nums) >= 1 else 15.0
@@ -346,7 +354,6 @@ def _fallback_parse_search_config(user_prompt: str) -> SearchConfig:
     if p_min > p_max:
         p_min, p_max = p_max, p_min
 
-    # Rimuove parti di prezzo ed esclusioni per isolare il nome prodotto
     clean = re.sub(r"\b(tra|da|a|euro|€|funzionante|condizioni|ottime|buone|console|gioco)\b", " ", low)
     clean = re.sub(r"\b\d{1,4}\b", " ", clean)
     clean = re.sub(r"escludi.*$", "", clean)
@@ -592,11 +599,12 @@ async def api_register(req: AuthRequest, response: Response):
     if "@" not in email or len(req.password) < 6:
         raise HTTPException(status_code=400, detail="Email non valida o password inferiore a 6 caratteri.")
     link_code = secrets.token_urlsafe(12)
+    now_ts = int(time.time())
     try:
         with get_db() as conn, conn.cursor() as c:
             c.execute(
-                "INSERT INTO users (email, password_hash, telegram_link_code, created_at) VALUES (%s, %s, %s, %s) RETURNING id",
-                (email, hash_password(req.password), link_code, datetime.now().strftime("%Y-%m-%d %H:%M")),
+                "INSERT INTO users (email, password_hash, telegram_link_code, created_at, last_seen_ts) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (email, hash_password(req.password), link_code, datetime.now().strftime("%Y-%m-%d %H:%M"), now_ts),
             )
             user_id = c.fetchone()[0]
     except psycopg.errors.UniqueViolation:
@@ -639,7 +647,84 @@ async def api_me(request: Request):
         if TELEGRAM_BOT_USERNAME and user["telegram_link_code"]
         else None
     )
-    return {**user, "telegram_bot_link": bot_link}
+    return {**user, "telegram_bot_link": bot_link, "is_admin": is_user_admin(user)}
+
+
+@app.get("/api/admin/overview")
+async def api_admin_overview(request: Request):
+    user = get_current_user(request)
+    if not is_user_admin(user):
+        raise HTTPException(status_code=403, detail="Accesso riservato all'amministratore.")
+
+    now_ts = int(time.time())
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("""
+            SELECT u.id, u.email, u.telegram_chat_id IS NOT NULL, u.telegram_enabled,
+                   u.created_at, u.last_seen_ts,
+                   COUNT(DISTINCT s.id) AS total_searches,
+                   COUNT(DISTINCT d.id) AS total_deals
+            FROM users u
+            LEFT JOIN searches s ON s.user_id = u.id
+            LEFT JOIN deals d ON d.user_id = u.id
+            GROUP BY u.id
+            ORDER BY COALESCE(u.last_seen_ts, 0) DESC, u.id DESC
+        """)
+        users_rows = c.fetchall()
+
+        c.execute("""
+            SELECT s.id, u.email, s.raw_prompt, s.config_json, s.active, s.lookback_days
+            FROM searches s
+            JOIN users u ON u.id = s.user_id
+            ORDER BY s.id DESC
+        """)
+        search_rows = c.fetchall()
+
+    users_list = []
+    online_count = 0
+    for r in users_rows:
+        last_ts = r[5]
+        is_online = bool(last_ts and (now_ts - last_ts) <= 300)
+        if is_online:
+            online_count += 1
+        last_seen_label = (
+            "Online ora"
+            if is_online
+            else (datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%d/%m %H:%M UTC") if last_ts else "Mai")
+        )
+        users_list.append({
+            "id": r[0],
+            "email": r[1],
+            "telegram_connected": bool(r[2]),
+            "telegram_enabled": bool(r[3]),
+            "created_at": r[4] or "-",
+            "is_online": is_online,
+            "last_seen_label": last_seen_label,
+            "total_searches": r[6],
+            "total_deals": r[7],
+        })
+
+    searches_list = []
+    for r in search_rows:
+        cfg = json.loads(r[3] or "{}")
+        searches_list.append({
+            "id": r[0],
+            "user_email": r[1],
+            "raw_prompt": r[2],
+            "title": cfg.get("title", ""),
+            "queries": cfg.get("search_queries", []),
+            "price_min": cfg.get("price_min", 0),
+            "price_max": cfg.get("price_max", 0),
+            "active": bool(r[4]),
+            "lookback_days": r[5],
+        })
+
+    return {
+        "online_count": online_count,
+        "total_users": len(users_list),
+        "total_searches": len(searches_list),
+        "users": users_list,
+        "searches": searches_list,
+    }
 
 
 @app.post("/api/telegram/toggle")
@@ -917,7 +1002,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .hidden { display:none !important; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 
-  .nav-tabs { display:flex; gap:8px; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+  .nav-tabs { display:flex; gap:8px; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:10px; flex-wrap:wrap; }
   .nav-tab { background:#131a2a; color:var(--muted); border:1px solid var(--border); padding:9px 16px; border-radius:10px; font-weight:700; }
   .nav-tab.active { background:var(--accent); color:#fff; border-color:var(--accent-hover); }
 
@@ -1007,6 +1092,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="nav-tabs">
       <button id="tab-btn-scout" class="nav-tab active" onclick="switchTab('scout')">🏆 Scout & Tier List</button>
       <button id="tab-btn-price" class="nav-tab" onclick="switchTab('price')">📊 Market Lab & Trend</button>
+      <button id="tab-btn-admin" class="nav-tab hidden" onclick="switchTab('admin')">👑 Admin</button>
     </div>
 
     <!-- TAB 1: SCOUT -->
@@ -1156,6 +1242,39 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
     </div>
+
+    <!-- TAB 3: ADMIN -->
+    <div id="tab-admin" class="hidden">
+      <div class="stats-bar">
+        <div class="stat-card">
+          <div class="stat-label">🟢 Online Ora (5m)</div>
+          <div class="stat-val" id="adm-online" style="color:var(--green);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">👥 Utenti Totali</div>
+          <div class="stat-val" id="adm-users">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">🔎 Ricerche Totali</div>
+          <div class="stat-val" id="adm-searches">0</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <strong>👥 Utenti Registrati & Stato Attività</strong>
+          <button class="secondary" style="padding:7px 12px;" onclick="loadAdmin()">↻ Aggiorna</button>
+        </div>
+        <div id="admin-users-list"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <strong>🔍 Cosa stanno cercando tutti gli utenti</strong>
+        </div>
+        <div id="admin-searches-list"></div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1181,8 +1300,11 @@ const TIERS = [
 function switchTab(tab) {
   document.getElementById('tab-scout').classList.toggle('hidden', tab !== 'scout');
   document.getElementById('tab-price').classList.toggle('hidden', tab !== 'price');
+  document.getElementById('tab-admin').classList.toggle('hidden', tab !== 'admin');
   document.getElementById('tab-btn-scout').classList.toggle('active', tab === 'scout');
   document.getElementById('tab-btn-price').classList.toggle('active', tab === 'price');
+  document.getElementById('tab-btn-admin').classList.toggle('active', tab === 'admin');
+  if (tab === 'admin') loadAdmin();
 }
 
 async function api(url, opts={}) {
@@ -1214,13 +1336,71 @@ async function init() {
     document.getElementById('auth-view').classList.add('hidden');
     document.getElementById('app-view').classList.remove('hidden');
     document.getElementById('user-email').textContent = me.email;
+    if (me.is_admin) {
+      document.getElementById('tab-btn-admin').classList.remove('hidden');
+    }
     renderTelegram(me);
     await loadSearches();
     await loadDeals();
-    setInterval(() => { loadDeals(); loadSearches(); }, 30000);
+    setInterval(() => {
+      loadDeals();
+      loadSearches();
+      if (!document.getElementById('tab-admin').classList.contains('hidden')) loadAdmin();
+    }, 30000);
   } catch {
     document.getElementById('auth-view').classList.remove('hidden');
     document.getElementById('app-view').classList.add('hidden');
+  }
+}
+
+async function loadAdmin() {
+  try {
+    const data = await api('/api/admin/overview');
+    document.getElementById('adm-online').textContent = data.online_count;
+    document.getElementById('adm-users').textContent = data.total_users;
+    document.getElementById('adm-searches').textContent = data.total_searches;
+
+    const uBox = document.getElementById('admin-users-list');
+    const sBox = document.getElementById('admin-searches-list');
+
+    uBox.innerHTML = data.users.map(u => `
+      <div class="search-item">
+        <div class="search-top">
+          <div class="row">
+            <span class="badge ${u.is_online ? 'badge-green' : 'badge-blue'}">
+              ${u.is_online ? '🟢 Online ora' : '🕒 ' + u.last_seen_label}
+            </span>
+            <strong>${u.email}</strong>
+            <span class="badge ${u.telegram_connected ? 'badge-green' : 'badge-gold'}">
+              ${u.telegram_connected ? (u.telegram_enabled ? 'TG ON' : 'TG Pausa') : 'No TG'}
+            </span>
+          </div>
+          <div style="font-size:0.8rem; color:var(--muted);">
+            Iscritto: ${u.created_at} · Ricerche: <b>${u.total_searches}</b> · Affari: <b>${u.total_deals}</b>
+          </div>
+        </div>
+      </div>
+    `).join('') || '<p style="color:var(--muted);">Nessun utente.</p>';
+
+    sBox.innerHTML = data.searches.map(s => `
+      <div class="search-item">
+        <div class="search-top">
+          <div class="row">
+            <span class="badge badge-blue">${s.user_email}</span>
+            <strong>${s.title}</strong>
+            <span class="badge ${s.active ? 'badge-green' : 'badge-gold'}">${s.active ? 'Attiva' : 'In pausa'}</span>
+          </div>
+          <div style="font-size:0.8rem; color:var(--muted);">
+            Budget: <b>${s.price_min}€ - ${s.price_max}€</b> · Query: ${(s.queries || []).join(', ')}
+          </div>
+        </div>
+        <div style="font-size:0.78rem; color:var(--muted); margin-top:5px;">
+          Prompt: "${s.raw_prompt || ''}"
+        </div>
+      </div>
+    `).join('') || '<p style="color:var(--muted);">Nessuna ricerca.</p>';
+  } catch (e) {
+    alert('Errore Admin: ' + e.message);
   }
 }
 
