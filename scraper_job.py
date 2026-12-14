@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import json
 import os
 import re
@@ -26,18 +25,10 @@ APP_URL = (os.environ.get("APP_URL") or "https://vinted-scraper-ai.vercel.app").
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-
-# Vision con timeout corto; se lento passa istantaneamente al modello veloce Bolt E4B (~1.5s)
-NVIDIA_VISION_MODELS = [
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
-]
-NVIDIA_TEXT_MODELS = [
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "nvidia/nemotron-3-ultra-550b-a55b",
-]
+NVIDIA_FAST_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
 
 GEMINI_EXHAUSTED = False
-MAX_RUNTIME_SECONDS = 195
+MAX_RUNTIME_SECONDS = 190
 
 
 class DealEvaluation(BaseModel):
@@ -79,33 +70,17 @@ def _extract_json_block(text: str) -> str:
     return m.group(0) if m else text
 
 
-def _post_nvidia_chat(model_name: str, user_content, req_timeout: int = 15) -> str:
-    payload = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": "Rispondi esclusivamente con un oggetto JSON valido senza markdown né thinking."},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 1200,
-    }
-
-    resp = requests.post(
-        "https://integrate.api.nvidia.com/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {NVIDIA_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=req_timeout,
-    )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"HTTP {resp.status_code} ({model_name}): {resp.text[:160]}")
-    msg = resp.json()["choices"][0]["message"]
-    return (msg.get("content") or "").strip()
+def _is_valid_product_photo(url: str) -> bool:
+    if not url or not url.startswith("http"):
+        return False
+    low = url.lower()
+    bad_tokens = ("logo", "avatar", "icon", "badge", ".svg", "/assets/", "placeholder", "flag", "star")
+    if any(t in low for t in bad_tokens):
+        return False
+    return "vinted.net/t/" in low or "vinted" in low
 
 
-def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], schema_cls):
+def call_nvidia_fast_json(prompt: str, schema_cls):
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY non configurata")
     example_fields = {
@@ -114,40 +89,36 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
     }
     full_prompt = (
         f"{prompt}\n\n"
-        f"Rispondi SOLO con un oggetto JSON completo e valido con queste esatte chiavi: "
-        f"{json.dumps(example_fields, ensure_ascii=False)}. Nessun testo prima o dopo il JSON."
+        f"Rispondi SUBITO e SOLO con un JSON valido con queste chiavi: "
+        f"{json.dumps(example_fields, ensure_ascii=False)}. Zero thinking, zero testo extra."
     )
 
-    last_err = None
-
-    # 1. Prova Vision con timeout corto (12s): se è carico non blocca il ciclo
-    if image_bytes_list:
-        content_parts = [{"type": "text", "text": full_prompt}]
-        for img_b in image_bytes_list[:1]:
-            b64 = base64.b64encode(img_b).decode("utf-8")
-            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-
-        for v_model in NVIDIA_VISION_MODELS:
-            try:
-                raw_text = _post_nvidia_chat(v_model, content_parts, req_timeout=12)
-                return schema_cls.model_validate_json(_extract_json_block(raw_text))
-            except Exception as e:
-                last_err = e
-
-    # 2. Fallback istantaneo su modello testo veloce (Bolt E4B risponde in ~1-2s)
-    for t_model in NVIDIA_TEXT_MODELS:
-        try:
-            raw_text = _post_nvidia_chat(t_model, full_prompt, req_timeout=14)
-            return schema_cls.model_validate_json(_extract_json_block(raw_text))
-        except Exception as e:
-            last_err = e
-
-    raise last_err
+    resp = requests.post(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {NVIDIA_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": NVIDIA_FAST_MODEL,
+            "messages": [
+                {"role": "system", "content": "Output ONLY valid compact JSON. No <think> tags, no markdown."},
+                {"role": "user", "content": full_prompt},
+            ],
+            "temperature": 0.15,
+            "max_tokens": 550,
+        },
+        timeout=18,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:140]}")
+    msg = resp.json()["choices"][0]["message"]
+    raw_text = (msg.get("content") or "").strip()
+    return schema_cls.model_validate_json(_extract_json_block(raw_text))
 
 
-def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_bytes_list: List[bytes] = None):
+def call_ai_with_fallback(contents, schema_cls, prompt_text: str = ""):
     global GEMINI_EXHAUSTED
-    image_bytes_list = image_bytes_list or []
     last_err = None
 
     if not GEMINI_EXHAUSTED:
@@ -168,19 +139,21 @@ def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_byt
                 err_str = str(e)
                 if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED")):
                     GEMINI_EXHAUSTED = True
-                    print("    ⚡ Quota Gemini esaurita: salto Gemini per tutto il resto del run -> fisso su NVIDIA NIM.")
+                    print("    ⚡ Quota Gemini esaurita: salto Gemini -> uso diretto NVIDIA Bolt.")
                     break
                 if any(k in err_str for k in ("503", "UNAVAILABLE", "404")):
                     continue
                 raise
 
     if NVIDIA_API_KEY:
-        return call_nvidia_multimodal_json(prompt_text, image_bytes_list, schema_cls)
+        return call_nvidia_fast_json(prompt_text, schema_cls)
 
     raise last_err
 
 
 def download_and_compress_image(url: str) -> bytes | None:
+    if not _is_valid_product_photo(url):
+        return None
     try:
         resp = cffi_requests.get(url, impersonate="chrome124", timeout=5)
         if resp.status_code != 200:
@@ -253,18 +226,10 @@ async def cleanup_sold_deals():
 
 def generate_ai_refinement(raw_prompt: str, config: dict) -> QueryRefinement | None:
     prompt = f"""
-    Questa ricerca su Vinted Italia non sta trovando annunci validi da diverse scansioni consecutive:
-    - Richiesta originale utente: "{raw_prompt}"
-    - Query attuali: {config.get('search_queries')}
-    - Budget attuale: {config.get('price_min')}€ - {config.get('price_max')}€
-    - Esclusioni attuali: {config.get('exclude_keywords')}
-
-    Suggerisci come ottimizzare i parametri per intercettare annunci reali senza perdere margine:
-    - 'reason': spiegazione chiara in italiano di 1-2 righe sul perché non trova nulla.
-    - 'suggested_queries': max 2 query più efficaci su Vinted.
-    - 'suggested_price_min': nuovo minimo consigliato.
-    - 'suggested_price_max': nuovo massimo consigliato (realistico per l'usato).
-    - 'suggested_excludes': parole da escludere pulite.
+    Questa ricerca su Vinted Italia non sta trovando annunci validi:
+    - Richiesta: "{raw_prompt}"
+    - Query: {config.get('search_queries')} | Budget: {config.get('price_min')}€ - {config.get('price_max')}€
+    Suggerisci parametri più efficaci in italiano ('reason', 'suggested_queries', 'suggested_price_min', 'suggested_price_max', 'suggested_excludes').
     """
     try:
         return call_ai_with_fallback([prompt], QueryRefinement, prompt_text=prompt)
@@ -279,12 +244,11 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
         "price_from": int(price_min),
         "price_to": int(price_max),
     }
-    base_url = "https://www.vinted.it/catalog"
-    url = f"{base_url}?{urlencode(params)}"
+    url = f"https://www.vinted.it/catalog?{urlencode(params)}"
     items = []
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=18000)
-        await page.wait_for_timeout(1500)
+        await page.wait_for_timeout(1800)
         raw_items = await page.evaluate("""() => {
             const results = [];
             const links = document.querySelectorAll('a[href*="/items/"]');
@@ -296,12 +260,20 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
                 seen.add(m[1]);
                 const card = a.closest('[data-testid*="grid-item"]') || a.parentElement?.parentElement || a;
                 const text = (card.innerText || a.title || '').trim();
-                const img = card.querySelector('img');
+                const imgs = Array.from(card.querySelectorAll('img'));
+                let bestPhoto = '';
+                for (const im of imgs) {
+                    const s = im.currentSrc || im.src || im.getAttribute('data-src') || '';
+                    if (s && s.includes('vinted.net/t/') && !s.includes('avatars')) {
+                        bestPhoto = s;
+                        break;
+                    }
+                }
                 results.push({
                     id: m[1],
                     url: href.split('?')[0],
                     raw_text: text,
-                    photo: img ? (img.src || img.getAttribute('data-src') || '') : ''
+                    photo: bestPhoto
                 });
                 if (results.length >= 20) break;
             }
@@ -333,70 +305,105 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
 async def inspect_item_detail(page, item: dict) -> dict:
     try:
         await page.goto(item["url"], wait_until="domcontentloaded", timeout=12000)
-        await page.wait_for_timeout(800)
+        await page.wait_for_timeout(1100)
         detail = await page.evaluate("""() => {
             const h1 = document.querySelector('h1');
             const descEl = document.querySelector('[itemprop="description"]') || document.querySelector('[data-testid="item-description"]');
-            const imgs = Array.from(document.querySelectorAll('img[src*="vinted"]'))
-                .map(i => i.src)
-                .filter(s => s && !s.includes('avatars') && !s.includes('icon'));
+            const domImgs = Array.from(document.querySelectorAll('img'))
+                .map(i => i.currentSrc || i.src || i.getAttribute('data-src') || '')
+                .filter(s => s.includes('vinted.net/t/') && !s.includes('avatars'));
             return {
                 title: h1 ? h1.innerText.trim() : '',
                 description: descEl ? descEl.innerText.trim() : '',
-                photos: [...new Set(imgs)].slice(0, 3)
+                dom_photos: domImgs,
+                html: document.documentElement.innerHTML
             };
         }""")
         if detail.get("title"):
             item["title"] = detail["title"]
         item["description"] = detail.get("description", "")
-        if detail.get("photos"):
-            item["photos"] = detail["photos"]
+
+        html_clean = (detail.get("html") or "").replace("\\/", "/")
+        cdn_matches = re.findall(r'https://images\d*\.vinted\.net/t/[^"\'\s<>]+', html_clean)
+        all_photos = []
+        for u in (detail.get("dom_photos") or []) + cdn_matches + item.get("photos", []):
+            if u and "avatars" not in u and _is_valid_product_photo(u) and u not in all_photos:
+                all_photos.append(u)
+        if all_photos:
+            item["photos"] = all_photos[:4]
     except Exception:
         item["description"] = item.get("description", "")
     return item
 
 
-def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> tuple[DealEvaluation | None, bool]:
-    """Restituisce (valutazione, ai_ok). Se ai_ok=False (timeout/rete), l'annuncio NON viene marcato come visto."""
+def _heuristic_fallback_eval(item: dict, config: dict) -> DealEvaluation:
+    price = float(item["price"])
+    market_avg = float(config.get("estimated_market_avg") or (config.get("price_max", 100) * 1.35))
+    offer = round(max(price * 0.78, min(price, market_avg * 0.65)), 2)
+    margin = round(market_avg - offer, 2)
+    ratio = price / max(1.0, market_avg)
+    if ratio <= 0.55:
+        score = 9
+    elif ratio <= 0.70:
+        score = 8
+    elif ratio <= 0.85:
+        score = 7
+    elif ratio <= 1.0:
+        score = 6
+    else:
+        score = 4
+
+    return DealEvaluation(
+        is_valid_match=True,
+        match_score=score,
+        pros=[f"Prezzo {price}€ vs media mercato {round(market_avg)}€"],
+        cons=["Valutazione rapida (AI occupata): controlla foto prima di offrire"],
+        estimated_resale=round(market_avg, 2),
+        recommended_offer=offer,
+        net_margin=margin,
+        negotiation_message=f"Ciao! Se è tutto perfettamente funzionante riusciresti a farmi {int(round(offer))}€? Lo prendo subito!",
+    )
+
+
+def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealEvaluation | None:
     market_avg = config.get("estimated_market_avg") or (config.get("price_max", 100) * 1.35)
     min_vinted_offer = round(item["price"] * 0.60, 2)
 
     prompt = f"""
-    Sei un esperto reseller italiano su Vinted. Valuta questo annuncio rispetto alla richiesta utente:
-    - Richiesta utente: "{raw_prompt}"
-    - Checklist visiva: {config.get('vision_checklist', [])}
-    - Titolo annuncio: "{item['title']}"
-    - Descrizione: "{item.get('description', '')[:500]}"
-    - Prezzo richiesto: {item['price']}€
-    - Prezzo medio di rivendita stimato sul mercato usato: {market_avg}€
+    Reseller esperto Vinted Italia. Valuta questo annuncio:
+    - Ricerca: "{raw_prompt}"
+    - Titolo: "{item['title']}"
+    - Descrizione: "{item.get('description', '')[:420]}"
+    - Prezzo: {item['price']}€ | Rivendita media stimata: {market_avg}€
 
-    REGOLE RIGIDE DI VALUTAZIONE:
-    1. 'match_score': numero intero STRICTAMENTE da 1 a 10 (NON usare scala 1-100! Es. 9 = affare top, 5 = mediocre, 1 = scarto).
-    2. Se l'oggetto è rotto, non funzionante, per ricambi, solo scatola o un accessorio/variante diversa da quanto richiesto, imposta 'is_valid_match': false e 'match_score': 1.
-    3. Calcola 'recommended_offer': su Vinted l'offerta minima consentita dal sistema è il 60% del prezzo richiesto (cioè >= {min_vinted_offer}€). Non proporre mai un'offerta inferiore a {min_vinted_offer}€ e non superare il prezzo richiesto.
-    4. Calcola 'net_margin': 'estimated_resale' meno 'recommended_offer' (considera 0€ di commissioni per chi vende su Vinted).
-    5. Scrivi 'negotiation_message': messaggio breve, educato e diretto in italiano per chiedere lo sconto a 'recommended_offer'€.
+    Regole JSON:
+    - 'is_valid_match': false se rotto, per ricambi, solo scatola o accessorio diverso.
+    - 'match_score': intero da 1 a 10 (mai 1-100).
+    - 'pros': max 2 punti forti brevi.
+    - 'cons': max 2 rischi/controlli brevi.
+    - 'estimated_resale': valore rivendita realistico in €.
+    - 'recommended_offer': offerta consigliata (>= {min_vinted_offer}€ e <= {item['price']}€).
+    - 'net_margin': estimated_resale - recommended_offer.
+    - 'negotiation_message': messaggio breve in italiano per offrire recommended_offer€.
     """
 
     contents = [prompt]
-    img_bytes_list = []
-    max_imgs = 1 if GEMINI_EXHAUSTED else 2
-    for photo_url in item.get("photos", [])[:max_imgs]:
-        img_bytes = download_and_compress_image(photo_url)
-        if img_bytes:
-            img_bytes_list.append(img_bytes)
-            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+    if not GEMINI_EXHAUSTED:
+        for photo_url in item.get("photos", [])[:2]:
+            img_bytes = download_and_compress_image(photo_url)
+            if img_bytes:
+                contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
 
     try:
-        ev = call_ai_with_fallback(contents, DealEvaluation, prompt_text=prompt, image_bytes_list=img_bytes_list)
+        ev = call_ai_with_fallback(contents, DealEvaluation, prompt_text=prompt)
         if ev.match_score > 10:
             ev.match_score = max(1, min(10, round(ev.match_score / 10)))
         else:
             ev.match_score = max(1, min(10, ev.match_score))
-        return ev, True
+        return ev
     except Exception as e:
-        print(f"  ⚠️ Errore valutazione AI su {item['id']}: {e}")
-        return None, False
+        print(f"  ⚠️ AI lenta su {item['id']} ({e}) -> uso stima matematica rapida.")
+        return _heuristic_fallback_eval(item, config)
 
 
 async def run_job():
@@ -430,7 +437,7 @@ async def run_job():
 
         for row in searches:
             if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
-                print(f"⏱️ Budget tempo ({MAX_RUNTIME_SECONDS}s) raggiunto: chiusura pulita, il resto prosegue al prossimo ciclo.")
+                print(f"⏱️ Budget tempo ({MAX_RUNTIME_SECONDS}s) raggiunto: chiusura pulita.")
                 break
 
             sid, uid, raw_prompt, cfg_json, lookback_days, init_done, empty_runs, sugg_json, tg_chat, tg_enabled = row
@@ -484,11 +491,8 @@ async def run_job():
                     print(f"⏱️ Stop valutazioni su [{title}] per limite tempo: riprenderà al prossimo run.")
                     break
                 it = await inspect_item_detail(page, it)
-                ev, ai_ok = evaluate_deal_multimodal(it, raw_prompt, cfg)
-                if not ai_ok:
-                    continue
+                ev = evaluate_deal_multimodal(it, raw_prompt, cfg)
 
-                # Segna come visto solo dopo valutazione AI riuscita
                 with get_db() as conn, conn.cursor() as c:
                     if is_new:
                         c.execute(
@@ -516,6 +520,7 @@ async def run_job():
                         ON CONFLICT (item_id, search_id) DO UPDATE SET
                             price = EXCLUDED.price,
                             previous_price = COALESCE(EXCLUDED.previous_price, deals.previous_price),
+                            photos_json = COALESCE(NULLIF(EXCLUDED.photos_json, '[]'), deals.photos_json),
                             match_score = EXCLUDED.match_score,
                             recommended_offer = EXCLUDED.recommended_offer,
                             net_margin = EXCLUDED.net_margin""",
@@ -526,7 +531,7 @@ async def run_job():
                             ev.recommended_offer, ev.net_margin, ev.negotiation_message, now_str, old_price,
                         ),
                     )
-                print(f"  ✅ Salvato [{ev.match_score}/10] {it['title'][:40]} ({it['price']}€ -> +{ev.net_margin}€)")
+                print(f"  ✅ Salvato [{ev.match_score}/10] {it['title'][:40]} ({it['price']}€ -> +{ev.net_margin}€) [foto: {len(it['photos'])}]")
                 if ev.match_score >= 8 and tg_enabled and tg_chat:
                     send_telegram_alert(tg_chat, title, it, ev, price_drop_from=old_price)
 
