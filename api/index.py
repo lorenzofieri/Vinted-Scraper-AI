@@ -1844,19 +1844,22 @@ async function loadDeals() {
   board.innerHTML = TIERS.map(t => {
     const items = allDeals.filter(t.test);
     const tilesHtml = items.length
-      ? items.map(d => `
-          <div class="tier-tile ${d.status==='bought'?'tile-bought':''}" onclick="openModal(${d.id})" title="${d.title.replace(/"/g,'')}">
-            ${d.photos[0]
-              ? `<img src="${d.photos[0]}" loading="lazy">`
-              : `<div class="no-img">${d.title.slice(0,28)}</div>`}
-            ${d.previous_price && d.previous_price > d.price ? `<span class="tile-drop">📉 -${Math.round(d.previous_price - d.price)}€</span>` : ''}
-            <span class="tile-badge">${d.status==='sold'?'✅':(d.status==='bought'?'🛍️':d.match_score+'/10')}</span>
-            <div class="tile-price">
-              <span>${d.price}€</span>
-              <span class="tile-margin">+${Math.round(d.net_margin)}€</span>
-            </div>
-          </div>
-        `).join('')
+      ? items.map(d => {
+          const safeTitle = (d.title || '').replace(/"/g, '').replace(/'/g, '');
+          const imgHtml = (d.photos && d.photos[0])
+            ? `<img src="${d.photos[0]}" referrerpolicy="no-referrer" loading="lazy" onerror="this.outerHTML='<div class=\\'no-img\\'>${safeTitle.slice(0,26)}</div>'">`
+            : `<div class="no-img">${safeTitle.slice(0,26)}</div>`;
+          return `
+            <div class="tier-tile ${d.status==='bought'?'tile-bought':''}" onclick="openModal(${d.id})" title="${safeTitle}">
+              ${imgHtml}
+              ${d.previous_price && d.previous_price > d.price ? `<span class="tile-drop">📉 -${Math.round(d.previous_price - d.price)}€</span>` : ''}
+              <span class="tile-badge">${d.status==='sold'?'✅':(d.status==='bought'?'🛍️':d.match_score+'/10')}</span>
+              <div class="tile-price">
+                <span>${d.price}€</span>
+                <span class="tile-margin">+${Math.round(d.net_margin)}€</span>
+              </div>
+            </div>`;
+        }).join('')
       : `<span class="tier-empty">Nessun annuncio in fascia ${t.label}</span>`;
 
     return `
@@ -1876,7 +1879,7 @@ function openModal(dealId) {
   const m = document.getElementById('modal-content');
   m.innerHTML = `
     <button class="modal-close" onclick="closeModal()">✕</button>
-    ${d.photos[0] ? `<img class="modal-img" src="${d.photos[0]}">` : ''}
+    ${d.photos && d.photos[0] ? `<img class="modal-img" src="${d.photos[0]}" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : ''}
     <div class="row" style="margin-bottom:8px;">
       <span class="badge badge-green">Score ${d.match_score}/10</span>
       <span style="font-size:0.8rem;color:var(--muted);">${d.search_title} · ${d.created_at || ''}</span>
