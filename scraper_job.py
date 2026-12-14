@@ -27,19 +27,16 @@ APP_URL = (os.environ.get("APP_URL") or "https://vinted-scraper-ai.vercel.app").
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 MODELS_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
-# I 3 modelli attivi come Free Endpoint su build.nvidia.com
+# Vision con timeout corto; se lento passa istantaneamente al modello veloce Bolt E4B (~1.5s)
 NVIDIA_VISION_MODELS = [
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
 ]
 NVIDIA_TEXT_MODELS = [
     "nvidia/nemotron-3.5-bolt-e4b",
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "nvidia/nemotron-3-ultra-550b-a55b",
 ]
 
-# Circuit breaker: appena Gemini va in 429, resta saltato per tutto il resto della scansione
 GEMINI_EXHAUSTED = False
-# Guardia anti-timeout (il job GitHub ha timeout 4 min = 240s; ci fermiamo puliti a 195s)
 MAX_RUNTIME_SECONDS = 195
 
 
@@ -82,18 +79,16 @@ def _extract_json_block(text: str) -> str:
     return m.group(0) if m else text
 
 
-def _post_nvidia_chat(model_name: str, user_content, use_json_format: bool = False) -> str:
+def _post_nvidia_chat(model_name: str, user_content, req_timeout: int = 15) -> str:
     payload = {
         "model": model_name,
         "messages": [
-            {"role": "system", "content": "Rispondi esclusivamente con un oggetto JSON valido senza markdown né testo extra."},
+            {"role": "system", "content": "Rispondi esclusivamente con un oggetto JSON valido senza markdown né thinking."},
             {"role": "user", "content": user_content},
         ],
         "temperature": 0.2,
-        "max_tokens": 2048,
+        "max_tokens": 1200,
     }
-    if use_json_format:
-        payload["response_format"] = {"type": "json_object"}
 
     resp = requests.post(
         "https://integrate.api.nvidia.com/v1/chat/completions",
@@ -102,10 +97,10 @@ def _post_nvidia_chat(model_name: str, user_content, use_json_format: bool = Fal
             "Content-Type": "application/json",
         },
         json=payload,
-        timeout=22,
+        timeout=req_timeout,
     )
     if resp.status_code >= 400:
-        raise RuntimeError(f"HTTP {resp.status_code} ({model_name}): {resp.text[:180]}")
+        raise RuntimeError(f"HTTP {resp.status_code} ({model_name}): {resp.text[:160]}")
     msg = resp.json()["choices"][0]["message"]
     return (msg.get("content") or "").strip()
 
@@ -125,7 +120,7 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
 
     last_err = None
 
-    # 1. Se ci sono immagini, prova prima i modelli Vision
+    # 1. Prova Vision con timeout corto (12s): se è carico non blocca il ciclo
     if image_bytes_list:
         content_parts = [{"type": "text", "text": full_prompt}]
         for img_b in image_bytes_list[:1]:
@@ -134,15 +129,15 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
 
         for v_model in NVIDIA_VISION_MODELS:
             try:
-                raw_text = _post_nvidia_chat(v_model, content_parts, use_json_format=False)
+                raw_text = _post_nvidia_chat(v_model, content_parts, req_timeout=12)
                 return schema_cls.model_validate_json(_extract_json_block(raw_text))
             except Exception as e:
                 last_err = e
 
-    # 2. Fallback testo puro sui modelli Free Endpoint (se solo testo o se vision ha dato 410/errore)
+    # 2. Fallback istantaneo su modello testo veloce (Bolt E4B risponde in ~1-2s)
     for t_model in NVIDIA_TEXT_MODELS:
         try:
-            raw_text = _post_nvidia_chat(t_model, full_prompt, use_json_format=False)
+            raw_text = _post_nvidia_chat(t_model, full_prompt, req_timeout=14)
             return schema_cls.model_validate_json(_extract_json_block(raw_text))
         except Exception as e:
             last_err = e
@@ -187,13 +182,13 @@ def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_byt
 
 def download_and_compress_image(url: str) -> bytes | None:
     try:
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=6)
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=5)
         if resp.status_code != 200:
             return None
         img = Image.open(BytesIO(resp.content)).convert("RGB")
-        img.thumbnail((512, 512))
+        img.thumbnail((384, 384))
         buf = BytesIO()
-        img.save(buf, format="JPEG", quality=65)
+        img.save(buf, format="JPEG", quality=60)
         return buf.getvalue()
     except Exception:
         return None
@@ -224,7 +219,6 @@ def send_telegram_alert(chat_id: int, search_title: str, item: dict, ev: DealEva
 
 
 async def cleanup_sold_deals():
-    """Controlla a rotazione gli annunci aperti nella Tier List ed elimina quelli già venduti su Vinted."""
     with get_db() as conn, conn.cursor() as c:
         c.execute("""
             SELECT id, url, title FROM deals
@@ -290,7 +284,7 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
     items = []
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=18000)
-        await page.wait_for_timeout(1600)
+        await page.wait_for_timeout(1500)
         raw_items = await page.evaluate("""() => {
             const results = [];
             const links = document.querySelectorAll('a[href*="/items/"]');
@@ -339,7 +333,7 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
 async def inspect_item_detail(page, item: dict) -> dict:
     try:
         await page.goto(item["url"], wait_until="domcontentloaded", timeout=12000)
-        await page.wait_for_timeout(900)
+        await page.wait_for_timeout(800)
         detail = await page.evaluate("""() => {
             const h1 = document.querySelector('h1');
             const descEl = document.querySelector('[itemprop="description"]') || document.querySelector('[data-testid="item-description"]');
@@ -362,7 +356,8 @@ async def inspect_item_detail(page, item: dict) -> dict:
     return item
 
 
-def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealEvaluation | None:
+def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> tuple[DealEvaluation | None, bool]:
+    """Restituisce (valutazione, ai_ok). Se ai_ok=False (timeout/rete), l'annuncio NON viene marcato come visto."""
     market_avg = config.get("estimated_market_avg") or (config.get("price_max", 100) * 1.35)
     min_vinted_offer = round(item["price"] * 0.60, 2)
 
@@ -398,10 +393,10 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
             ev.match_score = max(1, min(10, round(ev.match_score / 10)))
         else:
             ev.match_score = max(1, min(10, ev.match_score))
-        return ev
+        return ev, True
     except Exception as e:
         print(f"  ⚠️ Errore valutazione AI su {item['id']}: {e}")
-        return None
+        return None, False
 
 
 async def run_job():
@@ -464,12 +459,10 @@ async def run_job():
                     c.execute("SELECT price FROM seen_items WHERE item_id = %s AND search_id = %s", (iid, sid))
                     seen_row = c.fetchone()
                     if not seen_row:
-                        c.execute("INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s)", (iid, sid, it["price"]))
-                        new_or_dropped.append((it, None))
+                        new_or_dropped.append((it, None, True))
                     elif it["price"] < float(seen_row[0]) - 0.5:
                         old_p = float(seen_row[0])
-                        c.execute("UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s", (it["price"], iid, sid))
-                        new_or_dropped.append((it, old_p))
+                        new_or_dropped.append((it, old_p, False))
 
             if not new_or_dropped:
                 new_empty = empty_runs + 1
@@ -486,13 +479,30 @@ async def run_job():
                 c.execute("UPDATE searches SET empty_runs = 0, initial_scan_done = 1 WHERE id = %s", (sid,))
 
             max_evals = 4 if not init_done else 3
-            for it, old_price in new_or_dropped[:max_evals]:
+            for it, old_price, is_new in new_or_dropped[:max_evals]:
                 if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
                     print(f"⏱️ Stop valutazioni su [{title}] per limite tempo: riprenderà al prossimo run.")
                     break
                 it = await inspect_item_detail(page, it)
-                ev = evaluate_deal_multimodal(it, raw_prompt, cfg)
+                ev, ai_ok = evaluate_deal_multimodal(it, raw_prompt, cfg)
+                if not ai_ok:
+                    continue
+
+                # Segna come visto solo dopo valutazione AI riuscita
+                with get_db() as conn, conn.cursor() as c:
+                    if is_new:
+                        c.execute(
+                            "INSERT INTO seen_items (item_id, search_id, price) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                            (it["id"], sid, it["price"]),
+                        )
+                    else:
+                        c.execute(
+                            "UPDATE seen_items SET price = %s WHERE item_id = %s AND search_id = %s",
+                            (it["price"], it["id"], sid),
+                        )
+
                 if not ev or not ev.is_valid_match:
+                    print(f"  ⏭️ Scartato dall'AI: {it['title'][:40]} ({it['price']}€)")
                     continue
 
                 now_str = datetime.now(timezone.utc).strftime("%d/%m %H:%M")
