@@ -55,6 +55,14 @@ def init_db():
             )
         """)
         c.execute("""
+            CREATE TABLE IF NOT EXISTS invite_codes (
+                code TEXT PRIMARY KEY,
+                created_at TEXT,
+                used_by_email TEXT DEFAULT NULL,
+                used_at TEXT DEFAULT NULL
+            )
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS searches (
                 id SERIAL PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -213,6 +221,7 @@ class PriceCheckResult(BaseModel):
 class AuthRequest(BaseModel):
     email: str
     password: str
+    invite_code: Optional[str] = None
 
 
 class NewSearchRequest(BaseModel):
@@ -596,19 +605,38 @@ app = FastAPI(title="Vinted AI Scout")
 async def api_register(req: AuthRequest, response: Response):
     ensure_db()
     email = req.email.strip().lower()
+    code = (req.invite_code or "").strip().upper()
     if "@" not in email or len(req.password) < 6:
         raise HTTPException(status_code=400, detail="Email non valida o password inferiore a 6 caratteri.")
-    link_code = secrets.token_urlsafe(12)
+    if not code:
+        raise HTTPException(status_code=403, detail="Inserisci un codice di attivazione valido.")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     now_ts = int(time.time())
-    try:
-        with get_db() as conn, conn.cursor() as c:
+    link_code = secrets.token_urlsafe(12)
+
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("SELECT used_by_email FROM invite_codes WHERE code = %s", (code,))
+        inv = c.fetchone()
+        if not inv:
+            raise HTTPException(status_code=403, detail="Codice di attivazione inesistente.")
+        if inv[0] is not None:
+            raise HTTPException(status_code=403, detail="Questo codice di attivazione è già stato utilizzato.")
+
+        try:
             c.execute(
                 "INSERT INTO users (email, password_hash, telegram_link_code, created_at, last_seen_ts) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (email, hash_password(req.password), link_code, datetime.now().strftime("%Y-%m-%d %H:%M"), now_ts),
+                (email, hash_password(req.password), link_code, now_str, now_ts),
             )
             user_id = c.fetchone()[0]
-    except psycopg.errors.UniqueViolation:
-        raise HTTPException(status_code=400, detail="Questa email è già registrata.")
+        except psycopg.errors.UniqueViolation:
+            raise HTTPException(status_code=400, detail="Questa email è già registrata.")
+
+        c.execute(
+            "UPDATE invite_codes SET used_by_email = %s, used_at = %s WHERE code = %s",
+            (email, now_str, code),
+        )
+
     token = create_session_token(user_id)
     response.set_cookie("session_token", token, httponly=True, max_age=86400 * 30, samesite="lax", secure=True)
     return {"ok": True, "email": email}
@@ -679,6 +707,13 @@ async def api_admin_overview(request: Request):
         """)
         search_rows = c.fetchall()
 
+        c.execute("""
+            SELECT code, created_at, used_by_email, used_at
+            FROM invite_codes
+            ORDER BY used_by_email IS NOT NULL ASC, created_at DESC
+        """)
+        invite_rows = c.fetchall()
+
     users_list = []
     online_count = 0
     for r in users_rows:
@@ -718,13 +753,55 @@ async def api_admin_overview(request: Request):
             "lookback_days": r[5],
         })
 
+    invites_list = [
+        {"code": r[0], "created_at": r[1], "used_by_email": r[2], "used_at": r[3]}
+        for r in invite_rows
+    ]
+
     return {
         "online_count": online_count,
         "total_users": len(users_list),
         "total_searches": len(searches_list),
         "users": users_list,
         "searches": searches_list,
+        "invites": invites_list,
     }
+
+
+@app.post("/api/admin/invites")
+async def api_admin_create_invite(request: Request):
+    user = get_current_user(request)
+    if not is_user_admin(user):
+        raise HTTPException(status_code=403, detail="Accesso riservato all'amministratore.")
+    code = f"SCOUT-{secrets.token_hex(3).upper()}"
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("INSERT INTO invite_codes (code, created_at) VALUES (%s, %s)", (code, now_str))
+    return {"ok": True, "code": code}
+
+
+@app.delete("/api/admin/invites/{code}")
+async def api_admin_delete_invite(code: str, request: Request):
+    user = get_current_user(request)
+    if not is_user_admin(user):
+        raise HTTPException(status_code=403, detail="Accesso riservato all'amministratore.")
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("DELETE FROM invite_codes WHERE code = %s", (code.strip().upper(),))
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{target_user_id}")
+async def api_admin_delete_user(target_user_id: int, request: Request):
+    user = get_current_user(request)
+    if not is_user_admin(user):
+        raise HTTPException(status_code=403, detail="Accesso riservato all'amministratore.")
+    if target_user_id == user["id"]:
+        raise HTTPException(status_code=400, detail="Non puoi eliminare il tuo stesso account admin.")
+    with get_db() as conn, conn.cursor() as c:
+        c.execute("DELETE FROM deals WHERE user_id = %s", (target_user_id,))
+        c.execute("DELETE FROM searches WHERE user_id = %s", (target_user_id,))
+        c.execute("DELETE FROM users WHERE id = %s", (target_user_id,))
+    return {"ok": True}
 
 
 @app.post("/api/telegram/toggle")
@@ -1069,12 +1146,13 @@ HTML_PAGE = """<!DOCTYPE html>
 
 <div id="auth-view" class="auth-box hidden">
   <h2>🔎 Vinted <span>AI Scout</span></h2>
-  <p>Accedi o crea il tuo account gratuito per monitorare gli affari su Vinted con l'AI.</p>
+  <p>Accesso privato su invito. Inserisci il codice di attivazione per creare il tuo account.</p>
   <input id="email" type="email" placeholder="La tua email">
   <input id="password" type="password" placeholder="Password (min. 6 caratteri)">
+  <input id="invite-code" type="text" placeholder="Codice di attivazione (solo per nuova registrazione)" style="text-transform:uppercase;">
   <div class="row">
     <button style="flex:1" onclick="auth('login')">Accedi</button>
-    <button style="flex:1" class="secondary" onclick="auth('register')">Registrati</button>
+    <button style="flex:1" class="secondary" onclick="auth('register')">Attiva & Registrati</button>
   </div>
   <p id="auth-err" style="color:var(--red); margin-top:10px; font-size:0.85rem;"></p>
 </div>
@@ -1262,8 +1340,18 @@ HTML_PAGE = """<!DOCTYPE html>
 
       <div class="panel">
         <div class="panel-header">
+          <strong>🎟️ Codici di Attivazione (Inviti Monouso)</strong>
+          <div class="row">
+            <button onclick="createInviteCode()">➕ Genera Codice Invito</button>
+            <button class="secondary" onclick="loadAdmin()">↻ Aggiorna</button>
+          </div>
+        </div>
+        <div id="admin-invites-list"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
           <strong>👥 Utenti Registrati & Stato Attività</strong>
-          <button class="secondary" style="padding:7px 12px;" onclick="loadAdmin()">↻ Aggiorna</button>
         </div>
         <div id="admin-users-list"></div>
       </div>
@@ -1317,10 +1405,11 @@ async function api(url, opts={}) {
 async function auth(mode) {
   const email = document.getElementById('email').value;
   const password = document.getElementById('password').value;
+  const invite_code = document.getElementById('invite-code').value;
   const err = document.getElementById('auth-err');
   err.textContent = '';
   try {
-    await api('/api/auth/' + mode, { method:'POST', body: JSON.stringify({email, password}) });
+    await api('/api/auth/' + mode, { method:'POST', body: JSON.stringify({email, password, invite_code}) });
     init();
   } catch (e) { err.textContent = e.message; }
 }
@@ -1353,6 +1442,24 @@ async function init() {
   }
 }
 
+async function createInviteCode() {
+  const res = await api('/api/admin/invites', { method: 'POST' });
+  navigator.clipboard.writeText(res.code).catch(()=>{});
+  await loadAdmin();
+  alert(`Codice creato e copiato negli appunti: ${res.code}`);
+}
+
+async function deleteInviteCode(code) {
+  await api(`/api/admin/invites/${encodeURIComponent(code)}`, { method: 'DELETE' });
+  await loadAdmin();
+}
+
+async function deleteUserAdmin(uid, email) {
+  if (!confirm(`Eliminare definitivamente ${email} e tutte le sue ricerche?`)) return;
+  await api(`/api/admin/users/${uid}`, { method: 'DELETE' });
+  await loadAdmin();
+}
+
 async function loadAdmin() {
   try {
     const data = await api('/api/admin/overview');
@@ -1360,8 +1467,26 @@ async function loadAdmin() {
     document.getElementById('adm-users').textContent = data.total_users;
     document.getElementById('adm-searches').textContent = data.total_searches;
 
+    const iBox = document.getElementById('admin-invites-list');
     const uBox = document.getElementById('admin-users-list');
     const sBox = document.getElementById('admin-searches-list');
+
+    iBox.innerHTML = data.invites.map(inv => `
+      <div class="search-item">
+        <div class="search-top">
+          <div class="row">
+            <code style="font-size:0.95rem; font-weight:800; color:#38bdf8;">${inv.code}</code>
+            <span class="badge ${inv.used_by_email ? 'badge-gold' : 'badge-green'}">
+              ${inv.used_by_email ? 'Usato da ' + inv.used_by_email : 'Disponibile'}
+            </span>
+          </div>
+          <div class="row">
+            ${!inv.used_by_email ? `<button class="secondary" style="padding:5px 10px; font-size:0.8rem;" onclick="navigator.clipboard.writeText('${inv.code}')">📋 Copia</button>` : ''}
+            <button class="danger" style="padding:5px 10px; font-size:0.8rem;" onclick="deleteInviteCode('${inv.code}')">Elimina</button>
+          </div>
+        </div>
+      </div>
+    `).join('') || '<p style="color:var(--muted); font-size:0.85rem;">Nessun codice invito attivo. Clicca su "Genera Codice Invito" per crearne uno.</p>';
 
     uBox.innerHTML = data.users.map(u => `
       <div class="search-item">
@@ -1375,8 +1500,11 @@ async function loadAdmin() {
               ${u.telegram_connected ? (u.telegram_enabled ? 'TG ON' : 'TG Pausa') : 'No TG'}
             </span>
           </div>
-          <div style="font-size:0.8rem; color:var(--muted);">
-            Iscritto: ${u.created_at} · Ricerche: <b>${u.total_searches}</b> · Affari: <b>${u.total_deals}</b>
+          <div class="row">
+            <span style="font-size:0.8rem; color:var(--muted);">
+              Ricerche: <b>${u.total_searches}</b> · Affari: <b>${u.total_deals}</b>
+            </span>
+            ${u.id !== 1 ? `<button class="danger" style="padding:5px 10px; font-size:0.78rem;" onclick="deleteUserAdmin(${u.id}, '${u.email}')">🗑️ Elimina</button>` : ''}
           </div>
         </div>
       </div>
