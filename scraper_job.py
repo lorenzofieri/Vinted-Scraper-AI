@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import List
@@ -30,6 +31,8 @@ NVIDIA_TEXT_MODEL = "meta/llama-3.3-70b-instruct"
 
 # Circuit breaker: appena Gemini va in 429, resta saltato per tutto il resto della scansione
 GEMINI_EXHAUSTED = False
+# Guardia anti-timeout (il job GitHub ha timeout 4 min = 240s; ci fermiamo puliti a 195s)
+MAX_RUNTIME_SECONDS = 195
 
 
 class DealEvaluation(BaseModel):
@@ -85,7 +88,8 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
     )
     model_name = NVIDIA_VISION_MODEL if image_bytes_list else NVIDIA_TEXT_MODEL
     content_parts = [{"type": "text", "text": full_prompt}]
-    for img_b in image_bytes_list[:3]:
+    # Max 1 foto su NVIDIA Vision per mantenere le risposte veloci (~2-3s) ed evitare timeout
+    for img_b in image_bytes_list[:1]:
         b64 = base64.b64encode(img_b).decode("utf-8")
         content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
@@ -96,7 +100,7 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
             {"role": "user", "content": content_parts if image_bytes_list else full_prompt},
         ],
         "temperature": 0.2,
-        "max_tokens": 4096,
+        "max_tokens": 2048,
     }
     if not image_bytes_list:
         payload["response_format"] = {"type": "json_object"}
@@ -108,7 +112,7 @@ def call_nvidia_multimodal_json(prompt: str, image_bytes_list: List[bytes], sche
             "Content-Type": "application/json",
         },
         json=payload,
-        timeout=35,
+        timeout=20,
     )
     resp.raise_for_status()
     msg = resp.json()["choices"][0]["message"]
@@ -139,7 +143,7 @@ def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_byt
                 err_str = str(e)
                 if any(k in err_str for k in ("429", "RESOURCE_EXHAUSTED")):
                     GEMINI_EXHAUSTED = True
-                    print("    ⚡ Quota Gemini esaurita: blocco Gemini per tutto il resto del run e passo fisso su NVIDIA NIM.")
+                    print("    ⚡ Quota Gemini esaurita: salto Gemini per tutto il resto del run -> fisso su NVIDIA NIM.")
                     break
                 if any(k in err_str for k in ("503", "UNAVAILABLE", "404")):
                     continue
@@ -153,13 +157,13 @@ def call_ai_with_fallback(contents, schema_cls, prompt_text: str = "", image_byt
 
 def download_and_compress_image(url: str) -> bytes | None:
     try:
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=8)
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=6)
         if resp.status_code != 200:
             return None
         img = Image.open(BytesIO(resp.content)).convert("RGB")
-        img.thumbnail((640, 640))
+        img.thumbnail((512, 512))
         buf = BytesIO()
-        img.save(buf, format="JPEG", quality=70)
+        img.save(buf, format="JPEG", quality=65)
         return buf.getvalue()
     except Exception:
         return None
@@ -183,7 +187,7 @@ def send_telegram_alert(chat_id: int, search_title: str, item: dict, ev: DealEva
         requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
             json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": False},
-            timeout=10,
+            timeout=8,
         )
     except Exception as e:
         print(f"  ⚠️ Errore invio Telegram: {e}")
@@ -195,7 +199,7 @@ async def cleanup_sold_deals():
         c.execute("""
             SELECT id, url, title FROM deals
             WHERE COALESCE(status, 'open') = 'open' AND match_score >= 6
-            ORDER BY RANDOM() LIMIT 12
+            ORDER BY RANDOM() LIMIT 6
         """)
         rows = c.fetchall()
 
@@ -205,7 +209,7 @@ async def cleanup_sold_deals():
     removed = 0
     for deal_id, url, title in rows:
         try:
-            resp = cffi_requests.get(url, impersonate="chrome124", timeout=7)
+            resp = cffi_requests.get(url, impersonate="chrome124", timeout=5)
             html_low = resp.text.lower()
             is_sold = (
                 resp.status_code == 404
@@ -255,8 +259,8 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
     url = f"{base_url}?{urlencode(params)}"
     items = []
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=22000)
-        await page.wait_for_timeout(2200)
+        await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+        await page.wait_for_timeout(1600)
         raw_items = await page.evaluate("""() => {
             const results = [];
             const links = document.querySelectorAll('a[href*="/items/"]');
@@ -275,7 +279,7 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
                     raw_text: text,
                     photo: img ? (img.src || img.getAttribute('data-src') || '') : ''
                 });
-                if (results.length >= 25) break;
+                if (results.length >= 20) break;
             }
             return results;
         }""")
@@ -304,8 +308,8 @@ async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: f
 
 async def inspect_item_detail(page, item: dict) -> dict:
     try:
-        await page.goto(item["url"], wait_until="domcontentloaded", timeout=15000)
-        await page.wait_for_timeout(1200)
+        await page.goto(item["url"], wait_until="domcontentloaded", timeout=12000)
+        await page.wait_for_timeout(900)
         detail = await page.evaluate("""() => {
             const h1 = document.querySelector('h1');
             const descEl = document.querySelector('[itemprop="description"]') || document.querySelector('[data-testid="item-description"]');
@@ -315,7 +319,7 @@ async def inspect_item_detail(page, item: dict) -> dict:
             return {
                 title: h1 ? h1.innerText.trim() : '',
                 description: descEl ? descEl.innerText.trim() : '',
-                photos: [...new Set(imgs)].slice(0, 4)
+                photos: [...new Set(imgs)].slice(0, 3)
             };
         }""")
         if detail.get("title"):
@@ -337,7 +341,7 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
     - Richiesta utente: "{raw_prompt}"
     - Checklist visiva: {config.get('vision_checklist', [])}
     - Titolo annuncio: "{item['title']}"
-    - Descrizione: "{item.get('description', '')[:600]}"
+    - Descrizione: "{item.get('description', '')[:500]}"
     - Prezzo richiesto: {item['price']}€
     - Prezzo medio di rivendita stimato sul mercato usato: {market_avg}€
 
@@ -351,7 +355,9 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
 
     contents = [prompt]
     img_bytes_list = []
-    for photo_url in item.get("photos", [])[:3]:
+    # Se Gemini è già esaurito scarichiamo solo la foto principale per velocizzare NVIDIA NIM
+    max_imgs = 1 if GEMINI_EXHAUSTED else 2
+    for photo_url in item.get("photos", [])[:max_imgs]:
         img_bytes = download_and_compress_image(photo_url)
         if img_bytes:
             img_bytes_list.append(img_bytes)
@@ -359,7 +365,6 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
 
     try:
         ev = call_ai_with_fallback(contents, DealEvaluation, prompt_text=prompt, image_bytes_list=img_bytes_list)
-        # Normalizza se il modello restituisce comunque 10-100 invece di 1-10
         if ev.match_score > 10:
             ev.match_score = max(1, min(10, round(ev.match_score / 10)))
         else:
@@ -371,6 +376,7 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
 
 
 async def run_job():
+    start_time = time.monotonic()
     ensure_schema()
     await cleanup_sold_deals()
 
@@ -382,6 +388,7 @@ async def run_job():
             FROM searches s
             JOIN users u ON u.id = s.user_id
             WHERE s.active = 1
+            ORDER BY RANDOM()
         """)
         searches = c.fetchall()
 
@@ -398,6 +405,10 @@ async def run_job():
         page = await context.new_page()
 
         for row in searches:
+            if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
+                print(f"⏱️ Budget tempo ({MAX_RUNTIME_SECONDS}s) raggiunto: chiusura pulita, il resto prosegue al prossimo ciclo.")
+                break
+
             sid, uid, raw_prompt, cfg_json, lookback_days, init_done, empty_runs, sugg_json, tg_chat, tg_enabled = row
             cfg = json.loads(cfg_json)
             title = cfg.get("title", "Ricerca")
@@ -409,6 +420,8 @@ async def run_job():
             print(f"\n🔎 Scansione [{title}] ({p_min}€ - {p_max}€)...")
             candidates = {}
             for q in queries:
+                if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
+                    break
                 found = await scrape_vinted_catalog(page, q, p_min, p_max)
                 for it in found:
                     low_t = it["title"].lower()
@@ -443,8 +456,11 @@ async def run_job():
             with get_db() as conn, conn.cursor() as c:
                 c.execute("UPDATE searches SET empty_runs = 0, initial_scan_done = 1 WHERE id = %s", (sid,))
 
-            max_evals = 6 if not init_done else 4
+            max_evals = 4 if not init_done else 3
             for it, old_price in new_or_dropped[:max_evals]:
+                if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
+                    print(f"⏱️ Stop valutazioni su [{title}] per limite tempo: riprenderà al prossimo run.")
+                    break
                 it = await inspect_item_detail(page, it)
                 ev = evaluate_deal_multimodal(it, raw_prompt, cfg)
                 if not ev or not ev.is_valid_match:
@@ -476,6 +492,7 @@ async def run_job():
                     send_telegram_alert(tg_chat, title, it, ev, price_drop_from=old_price)
 
         await browser.close()
+    print(f"🏁 Run completato in {round(time.monotonic() - start_time, 1)}s.")
 
 
 if __name__ == "__main__":
