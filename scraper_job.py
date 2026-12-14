@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +23,9 @@ DATABASE_URL = os.environ["DATABASE_URL"].strip()
 TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 APP_URL = (os.environ.get("APP_URL") or "https://vinted-scraper-ai.vercel.app").strip().rstrip("/")
 
-# Motore AI esclusivo dello scraper: NVIDIA NIM (multimodale + reasoning)
+SHARD_INDEX = int(os.environ.get("SHARD_INDEX", "0"))
+TOTAL_SHARDS = max(1, int(os.environ.get("TOTAL_SHARDS", "1")))
+
 NVIDIA_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 NVIDIA_REASONING_MODELS = [
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -30,8 +33,9 @@ NVIDIA_REASONING_MODELS = [
     "nvidia/nemotron-3.5-bolt-e4b",
 ]
 
-MAX_RUNTIME_SECONDS = 200
-PARALLEL_AI_WORKERS = 5
+MAX_RUNTIME_SECONDS = 280
+CONCURRENT_TABS_PER_SHARD = 2
+PARALLEL_AI_WORKERS = 6
 
 
 class DealEvaluation(BaseModel):
@@ -69,9 +73,19 @@ def ensure_schema():
 
 def _extract_json_block(text: str) -> str:
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    matches = re.findall(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", cleaned, flags=re.DOTALL)
-    if matches:
-        return matches[-1]
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    decoder = json.JSONDecoder()
+    candidates = []
+    for idx, ch in enumerate(cleaned):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(cleaned[idx:])
+                if isinstance(obj, dict):
+                    candidates.append(json.dumps(obj, ensure_ascii=False))
+            except Exception:
+                continue
+    if candidates:
+        return candidates[-1]
     m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     return m.group(0) if m else cleaned
 
@@ -86,6 +100,11 @@ def _is_valid_product_photo(url: str) -> bool:
     return "vinted.net/t/" in low or "vinted" in low
 
 
+def _is_bot_challenge_title(title: str) -> bool:
+    low = (title or "").strip().lower()
+    return low in ("please wait", "just a moment", "just a moment...", "attention required!", "access denied") or len(low) < 3
+
+
 def _post_nvidia_full_reasoning(model_name: str, user_content) -> str:
     payload = {
         "model": model_name,
@@ -94,7 +113,7 @@ def _post_nvidia_full_reasoning(model_name: str, user_content) -> str:
                 "role": "system",
                 "content": (
                     "Sei un analista senior di reselling su Vinted Italia. "
-                    "Ragiona pure con calma e precisione (anche usando <think>...</think>) per verificare se l'oggetto "
+                    "Ragiona con precisione (puoi usare <think>...</think>) per verificare se l'oggetto "
                     "corrisponde esattamente a ciò che cerca l'utente e non è un accessorio, custodia, gioco singolo, "
                     "scatola vuota o oggetto rotto. Alla fine del ragionamento scrivi un singolo oggetto JSON valido."
                 ),
@@ -102,7 +121,7 @@ def _post_nvidia_full_reasoning(model_name: str, user_content) -> str:
             {"role": "user", "content": user_content},
         ],
         "temperature": 0.25,
-        "max_tokens": 4096,
+        "max_tokens": 3072,
     }
 
     resp = requests.post(
@@ -112,7 +131,7 @@ def _post_nvidia_full_reasoning(model_name: str, user_content) -> str:
             "Content-Type": "application/json",
         },
         json=payload,
-        timeout=55,
+        timeout=50,
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"HTTP {resp.status_code} ({model_name}): {resp.text[:160]}")
@@ -134,10 +153,9 @@ def call_nvidia_deep_json(prompt: str, schema_cls, image_bytes_list: List[bytes]
 
     last_err = None
 
-    # 1. Analisi multimodale con foto reali su Vision 120B (ragionamento completo)
     if image_bytes_list:
         content_parts = [{"type": "text", "text": full_prompt}]
-        for img_b in image_bytes_list[:2]:
+        for img_b in image_bytes_list[:1]:
             b64 = base64.b64encode(img_b).decode("utf-8")
             content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         try:
@@ -146,7 +164,6 @@ def call_nvidia_deep_json(prompt: str, schema_cls, image_bytes_list: List[bytes]
         except Exception as e:
             last_err = e
 
-    # 2. Catena modelli reasoning testuali NVIDIA
     for m_name in NVIDIA_REASONING_MODELS:
         try:
             raw_text = _post_nvidia_full_reasoning(m_name, full_prompt)
@@ -162,13 +179,13 @@ def download_and_compress_image(url: str) -> bytes | None:
     if not _is_valid_product_photo(url):
         return None
     try:
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=7)
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=6)
         if resp.status_code != 200:
             return None
         img = Image.open(BytesIO(resp.content)).convert("RGB")
-        img.thumbnail((640, 640))
+        img.thumbnail((512, 512))
         buf = BytesIO()
-        img.save(buf, format="JPEG", quality=72)
+        img.save(buf, format="JPEG", quality=68)
         return buf.getvalue()
     except Exception:
         return None
@@ -245,103 +262,148 @@ def generate_ai_refinement(raw_prompt: str, config: dict) -> QueryRefinement | N
         return None
 
 
-async def scrape_vinted_catalog(page, query: str, price_min: float, price_max: float) -> List[dict]:
+async def _handle_route(route):
+    try:
+        if route.request.resource_type in ("stylesheet", "font", "media"):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        pass
+
+
+async def _new_fast_page(context):
+    page = await context.new_page()
+    await page.route("**/*", _handle_route)
+    return page
+
+
+async def scrape_vinted_catalog(
+    context,
+    tab_sem: asyncio.Semaphore,
+    query: str,
+    price_min: float,
+    price_max: float,
+    order: str = "newest_first",
+) -> List[dict]:
     params = {
         "search_text": query,
-        "order": "newest_first",
+        "order": order,
         "price_from": int(price_min),
         "price_to": int(price_max),
     }
     url = f"https://www.vinted.it/catalog?{urlencode(params)}"
     items = []
-    try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=18000)
-        await page.wait_for_timeout(1700)
-        raw_items = await page.evaluate("""() => {
-            const results = [];
-            const links = document.querySelectorAll('a[href*="/items/"]');
-            const seen = new Set();
-            for (const a of links) {
-                const href = a.href || '';
-                const m = href.match(/\\/items\\/(\\d+)/);
-                if (!m || seen.has(m[1])) continue;
-                seen.add(m[1]);
-                const card = a.closest('[data-testid*="grid-item"]') || a.parentElement?.parentElement || a;
-                const text = (card.innerText || a.title || '').trim();
-                const imgs = Array.from(card.querySelectorAll('img'));
-                let bestPhoto = '';
-                for (const im of imgs) {
-                    const s = im.currentSrc || im.src || im.getAttribute('data-src') || '';
-                    if (s && s.includes('vinted.net/t/') && !s.includes('avatars')) {
-                        bestPhoto = s;
-                        break;
+    async with tab_sem:
+        await asyncio.sleep(random.uniform(0.35, 1.25))
+        page = await _new_fast_page(context)
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            await page.wait_for_timeout(1600)
+
+            page_title = await page.title()
+            if _is_bot_challenge_title(page_title):
+                print(f"  🛡️ Challenge anti-bot Vinted su '{query}' ({order}), attendo 4s...")
+                await page.wait_for_timeout(4000)
+
+            raw_items = await page.evaluate("""() => {
+                const results = [];
+                const links = document.querySelectorAll('a[href*="/items/"]');
+                const seen = new Set();
+                for (const a of links) {
+                    const href = a.href || '';
+                    const m = href.match(/\\/items\\/(\\d+)/);
+                    if (!m || seen.has(m[1])) continue;
+                    seen.add(m[1]);
+                    const card = a.closest('[data-testid*="grid-item"]') || a.parentElement?.parentElement || a;
+                    const text = (card.innerText || a.title || '').trim();
+                    const imgs = Array.from(card.querySelectorAll('img'));
+                    let bestPhoto = '';
+                    for (const im of imgs) {
+                        const s = im.currentSrc || im.src || im.getAttribute('data-src') || '';
+                        if (s && s.includes('vinted.net/t/') && !s.includes('avatars')) {
+                            bestPhoto = s;
+                            break;
+                        }
                     }
+                    results.push({
+                        id: m[1],
+                        url: href.split('?')[0],
+                        raw_text: text,
+                        photo: bestPhoto
+                    });
+                    if (results.length >= 24) break;
                 }
-                results.push({
-                    id: m[1],
-                    url: href.split('?')[0],
-                    raw_text: text,
-                    photo: bestPhoto
-                });
-                if (results.length >= 20) break;
-            }
-            return results;
-        }""")
-        for r in raw_items:
-            lines = [ln.strip() for ln in r["raw_text"].splitlines() if ln.strip()]
-            price = None
-            for ln in lines:
-                pm = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*€", ln)
-                if pm:
-                    price = float(pm.group(1).replace(",", "."))
-                    break
-            if price is None or price < price_min or price > price_max:
-                continue
-            title = lines[0] if lines else f"Articolo Vinted #{r['id']}"
-            items.append({
-                "id": r["id"],
-                "title": title,
-                "price": price,
-                "url": r["url"],
-                "photos": [r["photo"]] if r["photo"] else [],
-            })
-    except Exception as e:
-        print(f"  ⚠️ Errore scraping catalogo '{query}': {e}")
+                return results;
+            }""")
+            for r in raw_items:
+                lines = [ln.strip() for ln in r["raw_text"].splitlines() if ln.strip()]
+                price = None
+                for ln in lines:
+                    pm = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*€", ln)
+                    if pm:
+                        price = float(pm.group(1).replace(",", "."))
+                        break
+                if price is None or price < price_min or price > price_max:
+                    continue
+                title = lines[0] if lines else f"Articolo Vinted #{r['id']}"
+                if _is_bot_challenge_title(title):
+                    continue
+                items.append({
+                    "id": r["id"],
+                    "title": title,
+                    "price": price,
+                    "url": r["url"],
+                    "photos": [r["photo"]] if r["photo"] else [],
+                })
+        except Exception as e:
+            print(f"  ⚠️ Errore scraping catalogo '{query}' ({order}): {e}")
+        finally:
+            await page.close()
     return items
 
 
-async def inspect_item_detail(page, item: dict) -> dict:
-    try:
-        await page.goto(item["url"], wait_until="domcontentloaded", timeout=12000)
-        await page.wait_for_timeout(1000)
-        detail = await page.evaluate("""() => {
-            const h1 = document.querySelector('h1');
-            const descEl = document.querySelector('[itemprop="description"]') || document.querySelector('[data-testid="item-description"]');
-            const domImgs = Array.from(document.querySelectorAll('img'))
-                .map(i => i.currentSrc || i.src || i.getAttribute('data-src') || '')
-                .filter(s => s.includes('vinted.net/t/') && !s.includes('avatars'));
-            return {
-                title: h1 ? h1.innerText.trim() : '',
-                description: descEl ? descEl.innerText.trim() : '',
-                dom_photos: domImgs,
-                html: document.documentElement.innerHTML
-            };
-        }""")
-        if detail.get("title"):
-            item["title"] = detail["title"]
-        item["description"] = detail.get("description", "")
+async def inspect_item_detail(context, tab_sem: asyncio.Semaphore, item: dict) -> dict | None:
+    async with tab_sem:
+        await asyncio.sleep(random.uniform(0.25, 0.9))
+        page = await _new_fast_page(context)
+        try:
+            await page.goto(item["url"], wait_until="domcontentloaded", timeout=13000)
+            await page.wait_for_timeout(1000)
+            detail = await page.evaluate("""() => {
+                const h1 = document.querySelector('h1');
+                const descEl = document.querySelector('[itemprop="description"]') || document.querySelector('[data-testid="item-description"]');
+                const domImgs = Array.from(document.querySelectorAll('img'))
+                    .map(i => i.currentSrc || i.src || i.getAttribute('data-src') || '')
+                    .filter(s => s.includes('vinted.net/t/') && !s.includes('avatars'));
+                return {
+                    page_title: document.title || '',
+                    title: h1 ? h1.innerText.trim() : '',
+                    description: descEl ? descEl.innerText.trim() : '',
+                    dom_photos: domImgs,
+                    html: document.documentElement.innerHTML
+                };
+            }""")
+            if _is_bot_challenge_title(detail.get("page_title")) or _is_bot_challenge_title(detail.get("title")):
+                return None
 
-        html_clean = (detail.get("html") or "").replace("\\/", "/")
-        cdn_matches = re.findall(r'https://images\d*\.vinted\.net/t/[^"\'\s<>]+', html_clean)
-        all_photos = []
-        for u in (detail.get("dom_photos") or []) + cdn_matches + item.get("photos", []):
-            if u and "avatars" not in u and _is_valid_product_photo(u) and u not in all_photos:
-                all_photos.append(u)
-        if all_photos:
-            item["photos"] = all_photos[:4]
-    except Exception:
-        item["description"] = item.get("description", "")
-    return item
+            if detail.get("title"):
+                item["title"] = detail["title"]
+            item["description"] = detail.get("description", "")
+
+            html_clean = (detail.get("html") or "").replace("\\/", "/")
+            cdn_matches = re.findall(r'https://images\d*\.vinted\.net/t/[^"\'\s<>]+', html_clean)
+            all_photos = []
+            for u in (detail.get("dom_photos") or []) + cdn_matches + item.get("photos", []):
+                if u and "avatars" not in u and _is_valid_product_photo(u) and u not in all_photos:
+                    all_photos.append(u)
+            if all_photos:
+                item["photos"] = all_photos[:4]
+            return item
+        except Exception:
+            return item
+        finally:
+            await page.close()
 
 
 def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealEvaluation | None:
@@ -368,7 +430,7 @@ def evaluate_deal_multimodal(item: dict, raw_prompt: str, config: dict) -> DealE
     """
 
     img_bytes_list = []
-    for photo_url in item.get("photos", [])[:2]:
+    for photo_url in item.get("photos", [])[:1]:
         img_bytes = download_and_compress_image(photo_url)
         if img_bytes:
             img_bytes_list.append(img_bytes)
@@ -406,7 +468,9 @@ async def evaluate_batch_parallel(items_to_eval: list, raw_prompt: str, cfg: dic
 async def run_job():
     start_time = time.monotonic()
     ensure_schema()
-    await cleanup_sold_deals()
+
+    if SHARD_INDEX == 0:
+        await cleanup_sold_deals()
 
     with get_db() as conn, conn.cursor() as c:
         c.execute("""
@@ -415,16 +479,21 @@ async def run_job():
                    u.telegram_chat_id, u.telegram_enabled
             FROM searches s
             JOIN users u ON u.id = s.user_id
-            WHERE s.active = 1
+            WHERE s.active = 1 AND MOD(s.id, %s) = %s
             ORDER BY RANDOM()
-        """)
+        """, (TOTAL_SHARDS, SHARD_INDEX))
         searches = c.fetchall()
 
+    print(
+        f"🚀 Avvio Shard {SHARD_INDEX + 1}/{TOTAL_SHARDS} "
+        f"({len(searches)} ricerche assegnate, {CONCURRENT_TABS_PER_SHARD} tab parallele, {PARALLEL_AI_WORKERS} AI worker)..."
+    )
+
     if not searches:
-        print("Nessuna ricerca attiva.")
+        print("Nessuna ricerca assegnata a questo shard.")
         return
 
-    print(f"🚀 Avvio Vinted Scout (Motore esclusivo: NVIDIA NIM, {PARALLEL_AI_WORKERS} worker paralleli)...")
+    tab_sem = asyncio.Semaphore(CONCURRENT_TABS_PER_SHARD)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -432,11 +501,10 @@ async def run_job():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             locale="it-IT",
         )
-        page = await context.new_page()
 
         for row in searches:
             if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
-                print(f"⏱️ Budget tempo ({MAX_RUNTIME_SECONDS}s) raggiunto: chiusura pulita.")
+                print(f"⏱️ Budget tempo ({MAX_RUNTIME_SECONDS}s) raggiunto su Shard {SHARD_INDEX + 1}: chiusura pulita.")
                 break
 
             sid, uid, raw_prompt, cfg_json, lookback_days, init_done, empty_runs, sugg_json, tg_chat, tg_enabled = row
@@ -447,13 +515,21 @@ async def run_job():
             p_min = float(cfg.get("price_min", 10))
             p_max = float(cfg.get("price_max", 200))
 
-            print(f"\n🔎 Scansione [{title}] ({p_min}€ - {p_max}€)...")
-            candidates = {}
+            print(f"\n🔎 [Shard {SHARD_INDEX + 1}] Scansione [{title}] ({p_min}€ - {p_max}€)...")
+
+            # Doppia strategia parallela: Cecchino (newest_first) + Rete a strascico (price_low_to_high)
+            scrape_tasks = []
             for q in queries:
-                if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
-                    break
-                found = await scrape_vinted_catalog(page, q, p_min, p_max)
-                for it in found:
+                scrape_tasks.append(scrape_vinted_catalog(context, tab_sem, q, p_min, p_max, order="newest_first"))
+                scrape_tasks.append(scrape_vinted_catalog(context, tab_sem, q, p_min, p_max, order="price_low_to_high"))
+
+            catalog_batches = await asyncio.gather(*scrape_tasks, return_exceptions=True)
+
+            candidates = {}
+            for batch in catalog_batches:
+                if isinstance(batch, Exception):
+                    continue
+                for it in batch:
                     low_t = it["title"].lower()
                     if any(ex in low_t for ex in excludes):
                         continue
@@ -484,14 +560,23 @@ async def run_job():
             with get_db() as conn, conn.cursor() as c:
                 c.execute("UPDATE searches SET empty_runs = 0, initial_scan_done = 1 WHERE id = %s", (sid,))
 
-            batch_size = 5 if not init_done else 4
-            inspected_batch = []
-            for it, old_price, is_new in new_or_dropped[:batch_size]:
-                if time.monotonic() - start_time > MAX_RUNTIME_SECONDS:
-                    break
-                it = await inspect_item_detail(page, it)
-                inspected_batch.append((it, old_price, is_new))
+            # Ispezione dettaglio annunci in parallelo sulle tab Chromium
+            batch_size = 6 if not init_done else 5
+            target_items = new_or_dropped[:batch_size]
+            inspect_tasks = [inspect_item_detail(context, tab_sem, it) for it, _, _ in target_items]
+            inspected_results = await asyncio.gather(*inspect_tasks, return_exceptions=True)
 
+            inspected_batch = []
+            for (it, old_price, is_new), res in zip(target_items, inspected_results):
+                if isinstance(res, Exception) or res is None:
+                    print(f"  🛡️ Pagina challenge Vinted saltata per {it['id']}")
+                    continue
+                inspected_batch.append((res, old_price, is_new))
+
+            if not inspected_batch:
+                continue
+
+            # Valutazione AI in parallelo su NVIDIA NIM
             evaluated_batch = await evaluate_batch_parallel(inspected_batch, raw_prompt, cfg)
 
             for it, old_price, is_new, ev in evaluated_batch:
@@ -541,7 +626,7 @@ async def run_job():
                     send_telegram_alert(tg_chat, title, it, ev, price_drop_from=old_price)
 
         await browser.close()
-    print(f"🏁 Run completato in {round(time.monotonic() - start_time, 1)}s.")
+    print(f"🏁 Shard {SHARD_INDEX + 1}/{TOTAL_SHARDS} completato in {round(time.monotonic() - start_time, 1)}s.")
 
 
 if __name__ == "__main__":
